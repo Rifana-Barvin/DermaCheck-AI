@@ -1455,12 +1455,19 @@ def page_hospitals():
                 f'[out:json][timeout:25];(node["amenity"="hospital"](around:{rad},{lat},{lon});'
                 f'way["amenity"="hospital"](around:{rad},{lat},{lon}););out center 40;'
             )
-            o_res = requests.post(
+            for _url in (
                 "https://overpass-api.de/api/interpreter",
-                data={"data": query},
-                headers=hdr,
-                timeout=40,
-            )
+                "https://overpass.kumi.systems/api/interpreter",
+            ):
+                try:
+                    o_res = requests.post(_url, data={"data": query}, headers=hdr, timeout=15)
+                    if o_res.status_code == 200 and o_res.text.strip().startswith("{"):
+                        break
+                except requests.exceptions.RequestException:
+                    o_res = None
+            if o_res is None:
+                st.warning("The map server timed out. Try a smaller search radius (such as 10–20 km) or try again.")
+                return
             if o_res.status_code != 200 or not o_res.text.strip().startswith("{"):
                 st.warning("The map server is busy right now. Please wait a few seconds and try again.")
                 return
