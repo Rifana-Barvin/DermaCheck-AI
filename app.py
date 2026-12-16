@@ -1438,15 +1438,26 @@ def page_hospitals():
     if st.button("Find hospitals") and place.strip():
         hdr = {"User-Agent": "DermaCheckAI/1.0 (student project)"}
         try:
+            q_place = place.strip()
             g_res = requests.get(
                 "https://nominatim.openstreetmap.org/search",
-                params={"q": place.strip(), "format": "json", "limit": 1},
+                params={"q": q_place, "format": "json", "limit": 1},
                 headers=hdr,
                 timeout=20,
             )
             g_res.raise_for_status()
             g_raw = g_res.text.lstrip()
             g = json.loads(g_raw) if g_raw.startswith("[") else []
+            if not g and "," not in q_place:
+                g_res = requests.get(
+                    "https://nominatim.openstreetmap.org/search",
+                    params={"q": f"{q_place}, India", "format": "json", "limit": 1},
+                    headers=hdr,
+                    timeout=20,
+                )
+                g_res.raise_for_status()
+                g_raw = g_res.text.lstrip()
+                g = json.loads(g_raw) if g_raw.startswith("[") else []
             if not g:
                 st.warning("Place not found. Try a bigger town name.")
                 return
