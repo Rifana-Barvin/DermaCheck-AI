@@ -9,6 +9,7 @@ from PIL import Image, ImageOps
 from huggingface_hub import hf_hub_download
 from streamlit_option_menu import option_menu
 from content import LANGS, UI, GUIDE
+from rag_engine import get_pdf_path, load_rag_assets, ask_rag
 
 # ================= SETTINGS (edit here) =================
 BIN_REPO, BIN_FILE = "RifanaBarvin/DermaCheck-Binary-Classifier", "model (1).h5"
@@ -1312,42 +1313,113 @@ def ask_gemini(prompt):
         return None
 
 
+
 def page_assistant():
+
     st.subheader("Skin health assistant")
-    st.caption("Answers only from a small knowledge base. It cannot diagnose or advise on medicines.")
+
+    st.caption(
+        "Ask questions about skin conditions, skin health, "
+        "ABCDE warning signs and prevention. "
+        "Answers are retrieved from the DermaCheck knowledge document."
+    )
+
+    st.warning(
+        "This assistant provides educational information only. "
+        "It cannot diagnose a condition or replace a dermatologist."
+    )
+
+    # Conversation history
     hist = st.session_state.setdefault("chat", [])
-    for m in hist:
-        st.chat_message(m["role"]).write(m["content"])
-    question = st.chat_input("Ask about a lesion type, ABCDE, sun safety...")
+
+    # Display previous messages
+    for message in hist:
+        st.chat_message(message["role"]).write(message["content"])
+
+    question = st.chat_input(
+        "Ask about skin health, lesions, ABCDE signs..."
+    )
+
     if not question:
         return
-    hist.append({"role": "user", "content": question})
+
+    hist.append({
+        "role": "user",
+        "content": question
+    })
+
     st.chat_message("user").write(question)
-    idx = retrieve(question)
-    sources = "\n".join(f"[{n + 1}] {KB[i]['title']}: {KB[i]['text']}" for n, i in enumerate(idx))
-    report = ""
-    p = current_patient()
-    if p:
-        s = q("SELECT * FROM screenings WHERE patient_id=? ORDER BY id DESC", (p["id"],), one=True)
-        if s:
-            report = (f"PATIENT REPORT: priority {s['triage']}, status {s['status']}, "
-                      f"most likely class {FULL.get(s['top_class'], 'not run')}, "
-                      f"doctor note: {s['doctor_note'] or 'none'}.")
-    lang = LANGS[st.session_state.get("lang", "en")][0]
-    prompt = (f"You are the DermaCheck assistant. Answer ONLY from the SOURCES and PATIENT REPORT. "
-              f"Never diagnose and never give drug doses. If the answer is not covered, say you do "
-              f"not know and advise seeing a dermatologist. Cite sources like [1]. "
-              f"Reply in {lang} in under 150 words.\n\nSOURCES:\n{sources}\n\n{report}\n\n"
-              f"QUESTION: {question}")
+
+    # Get the response language
+    lang_code = st.session_state.get("lang", "en")
+
+    language_names = {
+        "en": "English",
+        "ta": "Tamil",
+        "hi": "Hindi",
+        "te": "Telugu",
+        "ml": "Malayalam"
+    }
+
+    language = language_names.get(lang_code, "English")
+
+    answer = None
+    sources = []
+
     with st.chat_message("assistant"):
-        with st.spinner("Thinking..."):
-            ans = ask_gemini(prompt)
-        if ans is None:
-            ans = ("The AI answer service is not set up, so here are the most relevant passages "
-                   "from the knowledge base:\n\n" + sources)
-        st.write(ans)
-        st.caption("Sources: " + ", ".join(f"[{n + 1}] {KB[i]['title']}" for n, i in enumerate(idx)))
-    hist.append({"role": "assistant", "content": ans})
+
+        with st.spinner(
+            "Searching the DermaCheck knowledge base..."
+        ):
+
+            try:
+                # Load RAG knowledge base
+                pdf_path = get_pdf_path()
+                rag_assets = load_rag_assets(pdf_path)
+
+                # Groq API key
+                groq_key = secret("GROQ_API_KEY")
+
+                # Retrieve and generate answer
+                result = ask_rag(
+                    question=question,
+                    rag_assets=rag_assets,
+                    api_key=groq_key,
+                    language=language,
+                    num_chunks=3
+                )
+
+                answer = result["answer"]
+                sources = result["sources"]
+
+            except Exception as error:
+
+                st.error(
+                    f"RAG assistant could not respond: {error}"
+                )
+
+                answer = (
+                    "The knowledge assistant is temporarily unavailable. "
+                    "Please try again later or consult a dermatologist."
+                )
+
+        st.write(answer)
+
+        if sources:
+            with st.expander("View knowledge-base sources"):
+                for source in sources:
+                    st.markdown(
+                        f"- **{source['title']}**"
+                    )
+
+        st.caption(
+            "Information support only — not a medical diagnosis."
+        )
+
+    hist.append({
+        "role": "assistant",
+        "content": answer
+    })
 
 
 # ---------------- hospital finder ----------------
