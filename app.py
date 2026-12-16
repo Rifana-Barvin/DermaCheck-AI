@@ -9,6 +9,7 @@ from PIL import Image, ImageOps
 from huggingface_hub import hf_hub_download
 from streamlit_option_menu import option_menu
 from content import LANGS, UI, GUIDE
+from hospital_finder import render_hospital_finder
 
 # ================= SETTINGS (edit here) =================
 BIN_REPO, BIN_FILE = "RifanaBarvin/DermaCheck-Binary-Classifier", "model (1).h5"
@@ -1309,100 +1310,10 @@ def page_assistant():
 
 
 # ---------------- hospital finder ----------------
-def haversine(la1, lo1, la2, lo2):
-    r = 6371.0
-    p1, p2 = math.radians(la1), math.radians(la2)
-    dp, dl = p2 - p1, math.radians(lo2 - lo1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 2 * r * math.asin(math.sqrt(a))
-
-
 def page_hospitals():
-    st.subheader("Hospital finder")
-    place = st.text_input("Town or city", placeholder="Enter your nearest town or city")
-    radius = st.slider("Search radius (km)", 5, 50, 15)
-    if st.button("Find hospitals") and place.strip():
-        hdr = {"User-Agent": "DermaCheckAI/1.0 (student project)"}
-        try:
-            q_place = place.strip()
-            g_res = requests.get(
-                "https://nominatim.openstreetmap.org/search",
-                params={"q": q_place, "format": "json", "limit": 1},
-                headers=hdr,
-                timeout=20,
-            )
-            g_res.raise_for_status()
-            g_raw = g_res.text.lstrip()
-            g = json.loads(g_raw) if g_raw.startswith("[") else []
-            if not g and "," not in q_place:
-                g_res = requests.get(
-                    "https://nominatim.openstreetmap.org/search",
-                    params={"q": f"{q_place}, India", "format": "json", "limit": 1},
-                    headers=hdr,
-                    timeout=20,
-                )
-                g_res.raise_for_status()
-                g_raw = g_res.text.lstrip()
-                g = json.loads(g_raw) if g_raw.startswith("[") else []
-            if not g:
-                st.warning("Place not found. Try a bigger town name.")
-                return
-
-            lat, lon = float(g[0]["lat"]), float(g[0]["lon"])
-            rad = radius * 1000
-            query = (
-                f'[out:json][timeout:25];('
-                f'node["amenity"="hospital"](around:{rad},{lat},{lon});'
-                f'way["amenity"="hospital"](around:{rad},{lat},{lon});'
-                f');out center 40;'
-            )
-
-            data = None
-            for _url in (
-                "https://overpass-api.de/api/interpreter",
-                "https://overpass.kumi.systems/api/interpreter",
-            ):
-                try:
-                    o_res = requests.post(_url, data={"data": query}, headers=hdr, timeout=15)
-                    raw = o_res.text.lstrip()
-                    if o_res.status_code == 200 and raw.startswith("{"):
-                        data = json.loads(raw)
-                        break
-                except Exception:
-                    data = None
-
-            if data is None:
-                st.warning("The map server is busy or timed out. Try a smaller search radius (such as 10–20 km) or try again.")
-                return
-
-            rows = []
-            for e in data.get("elements", []):
-                tags = e.get("tags", {})
-                la = e.get("lat") or e.get("center", {}).get("lat")
-                lo = e.get("lon") or e.get("center", {}).get("lon")
-                if la is None or lo is None:
-                    continue
-                rows.append({
-                    "Hospital": tags.get("name", "(unnamed)"),
-                    "lat": la,
-                    "lon": lo,
-                    "Phone": tags.get("phone", ""),
-                    "Distance (km)": round(haversine(lat, lon, la, lo), 1),
-                })
-
-            if not rows:
-                st.warning("No hospitals found in OpenStreetMap for this area. Try a larger radius.")
-                return
-
-            df = pd.DataFrame(rows).sort_values("Distance (km)")
-            st.map(df[["lat", "lon"]])
-            st.dataframe(df[["Hospital", "Distance (km)", "Phone"]])
-            st.caption(
-                "Data comes from OpenStreetMap and may be incomplete. It does not show whether "
-                "a dermatology department is available, so call ahead."
-            )
-        except Exception as e:
-            st.error(f"The hospital search failed. Please try again later. ({e})")
+    p = current_patient()
+    default_town = (p["town"] or "") if p else ""
+    render_hospital_finder(default_town=default_town)
 
 
 # ---------------- doctor page ----------------
