@@ -127,10 +127,18 @@ def init_db():
                       ("prev_skin_cancer", "TEXT"), ("sun_exposure", "TEXT"),
                       ("allergies", "TEXT"), ("emergency_name", "TEXT"),
                       ("emergency_phone", "TEXT"), ("failed_logins", "INTEGER DEFAULT 0"),
-                      ("locked_until", "TEXT")]:
+                      ("locked_until", "TEXT"), ("height_cm", "REAL"), ("weight_kg", "REAL"),
+                      ("blood_group", "TEXT"), ("conditions", "TEXT"), ("report_lang", "TEXT"),
+                      ("auto_send", "TEXT")]:
         add_col("patients", col, decl)
     add_col("screenings", "area_id", "INTEGER")
     add_col("screenings", "size_mm", "REAL")
+    add_col("screenings", "duration", "TEXT")
+    add_col("screenings", "symptoms", "TEXT")
+    q("""CREATE TABLE IF NOT EXISTS consults(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, patient_id INTEGER NOT NULL, screening_id INTEGER,
+        message TEXT, preferred_time TEXT, status TEXT, doctor_reply TEXT,
+        created_at TEXT, updated_at TEXT)""", commit=True)
     q("CREATE INDEX IF NOT EXISTS idx_scr_patient ON screenings(patient_id, area_id)", commit=True)
     try:   # one account per phone number
         q("CREATE UNIQUE INDEX IF NOT EXISTS idx_patient_phone ON patients(phone)", commit=True)
@@ -193,6 +201,15 @@ def process_profile_photo(file):
     return b.getvalue()
 
 
+SEXES = ["Female", "Male", "Other"]
+BLOOD = ["Not known", "A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]
+CONDITIONS = ["Diabetes", "High blood pressure", "Thyroid problem", "Heart disease",
+              "Weak immunity (or taking steroid / immunity medicines)", "Organ transplant"]
+AUTO = {"Do not send automatically": "none", "Email me": "email", "SMS me": "sms", "Email and SMS": "both"}
+DURATIONS = ["Just noticed (less than 1 month)", "1 to 6 months", "6 to 12 months",
+             "More than a year", "Since birth"]
+SYMPTOMS = ["Itching", "Bleeding", "Pain or tenderness", "Oozing or crusting", "Has grown bigger",
+            "Has changed colour"]
 SKIN_TYPES = ["Always burns, never tans (very fair)", "Burns easily, tans slightly (fair)",
               "Burns sometimes, tans gradually (medium)", "Rarely burns, tans easily (olive / light brown)",
               "Very rarely burns (brown)", "Never burns (dark brown / black)", "Not sure"]
@@ -380,7 +397,7 @@ def thumb_bytes(img):
     return b.getvalue()
 
 
-def save_screening(pid, r, img, area_id=None, size_mm=None):
+def save_screening(pid, r, img, area_id=None, size_mm=None, duration=None, symptoms=None):
     top = eff_c = res_c = probs = mal = None
     if r["stage2"]:
         top = CLASSES[int(r["ens"].argmax())]
@@ -389,10 +406,11 @@ def save_screening(pid, r, img, area_id=None, size_mm=None):
         probs = json.dumps([float(p) for p in r["ens"]])
         mal = r["mal"]
     return q("""INSERT INTO screenings(patient_id,created_at,triage,p_cancer,mal,top_class,
-        eff_class,res_class,probs,abcde,status,doctor_note,thumb,area_id,size_mm)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        eff_class,res_class,probs,abcde,status,doctor_note,thumb,area_id,size_mm,duration,symptoms)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
              (pid, now(), r["triage"], r["p_cancer"], mal, top, eff_c, res_c, probs,
-              r["abcde"], "Pending review", "", thumb_bytes(img), area_id, size_mm), commit=True)
+              r["abcde"], "Pending review", "", thumb_bytes(img), area_id, size_mm,
+              duration, symptoms), commit=True)
 
 
 def safe(s):
@@ -412,6 +430,10 @@ def make_pdf(p, s):
     line("DermaCheck AI - Screening Report", 18, "B")
     line(f"Screening ID: DC-{s['id']:05d}    Date: {s['created_at']}")
     line(f"Patient: {p['name']}    Age: {p['age']}    Sex: {p['sex']}")
+    line(f"Height: {p['height_cm'] or '-'} cm    Weight: {p['weight_kg'] or '-'} kg    "
+         f"Blood group: {p['blood_group'] or '-'}")
+    if p["conditions"]:
+        line(f"Health conditions: {p['conditions']}")
     pdf.ln(2)
     if s["thumb"]:
         pdf.image(io.BytesIO(s["thumb"]), w=60)
@@ -470,78 +492,116 @@ def logout():
     st.rerun()
 
 
+def bmi_text(h, w):
+    if not h or not w:
+        return "not given"
+    b = w / ((h / 100) ** 2)
+    cat = "underweight" if b < 18.5 else "healthy weight" if b < 25 else "overweight" if b < 30 else "obese"
+    return f"{b:.1f} ({cat})"
+
+
+def country_code():
+    return str(secret("SMS_COUNTRY_CODE", "+91"))
+
+
+def details_fields(p=None):
+    """The health-details questions, used for both registration and editing."""
+    def g(k, d=None):
+        return p[k] if (p is not None and p[k] not in (None, "")) else d
+    c1, c2, c3 = st.columns(3)
+    age = c1.number_input("Age", 1, 120, int(g("age", 30)))
+    sex = c2.selectbox("Sex", SEXES, index=pick(SEXES, g("sex")))
+    town = c3.text_input("Town / village", value=g("town", ""))
+    c1, c2, c3 = st.columns(3)
+    height = c1.number_input("Height (cm)", 50.0, 250.0, float(g("height_cm", 160.0)), 1.0)
+    weight = c2.number_input("Weight (kg)", 10.0, 300.0, float(g("weight_kg", 60.0)), 0.5)
+    blood = c3.selectbox("Blood group", BLOOD, index=pick(BLOOD, g("blood_group")))
+    skin_type = st.selectbox("How does your skin react to the sun?", SKIN_TYPES,
+                             index=pick(SKIN_TYPES, g("skin_type")))
+    c1, c2, c3 = st.columns(3)
+    family = c1.selectbox("Anyone in your family had skin cancer?", YNN, index=pick(YNN, g("family_history")))
+    prev = c2.selectbox("Have you had skin cancer before?", YNN, index=pick(YNN, g("prev_skin_cancer")))
+    sun = c3.selectbox("Time spent in the sun", SUN, index=pick(SUN, g("sun_exposure")))
+    have = [c for c in (g("conditions", "") or "").split(", ") if c in CONDITIONS]
+    conds = st.multiselect("Do you have any of these health conditions?", CONDITIONS, default=have)
+    allergies = st.text_input("Allergies or medicines you take (optional)", value=g("allergies", ""))
+    c1, c2 = st.columns(2)
+    em_name = c1.text_input("Emergency contact name (optional)", value=g("emergency_name", ""))
+    em_phone = c2.text_input("Emergency contact phone (optional)", value=g("emergency_phone", ""))
+    st.markdown("**Getting your report**")
+    c1, c2 = st.columns(2)
+    codes = list(LANGS)
+    rlang = c1.selectbox("Language for my reports", codes, index=pick(codes, g("report_lang", "en")),
+                         format_func=lambda c: LANGS[c][2])
+    cur = {v: k for k, v in AUTO.items()}.get(g("auto_send", "none"), "Do not send automatically")
+    auto_lbl = c2.selectbox("Send my report after each check", list(AUTO), index=pick(list(AUTO), cur))
+    return dict(age=int(age), sex=sex, town=town.strip(), height_cm=float(height), weight_kg=float(weight),
+                blood_group=blood, skin_type=skin_type, family_history=family, prev_skin_cancer=prev,
+                sun_exposure=sun, conditions=", ".join(conds), allergies=allergies.strip(),
+                emergency_name=em_name.strip(), emergency_phone=norm_phone(em_phone),
+                report_lang=rlang, auto_send=AUTO[auto_lbl])
+
+
 def register_form():
-    st.subheader("New patient registration")
+    st.subheader("Create your account")
     with st.form("reg_form"):
-        st.markdown("**Account**")
+        st.markdown("**Your login**")
         name = st.text_input("Full name")
         c1, c2 = st.columns(2)
-        phone = c1.text_input("Phone number (10 digits, used to log in)")
-        email = c2.text_input("Email (optional)")
+        phone = c1.text_input("Mobile number (10 digits). You will log in with this.")
+        email = c2.text_input("Email (needed if you want reports by email)")
         c1, c2 = st.columns(2)
-        pw = c1.text_input("Password (at least 8 characters)", type="password")
-        pw2 = c2.text_input("Confirm password", type="password")
+        pw = c1.text_input("Choose a password (at least 8 characters)", type="password")
+        pw2 = c2.text_input("Type the password again", type="password")
 
-        st.markdown("**Your photograph** (a clear photo of your face, used to identify your record)")
+        st.markdown("**Your photograph** (a clear photo of your face, so your record is yours)")
         up = st.file_uploader("Upload a photo", type=["jpg", "jpeg", "png"], key="reg_photo")
         cam = st.camera_input("...or take one now", key="reg_cam")
 
-        st.markdown("**Personal details**")
-        c1, c2, c3 = st.columns(3)
-        age = c1.number_input("Age", 1, 120, 30)
-        sex = c2.selectbox("Sex", ["Female", "Male", "Other"])
-        town = c3.text_input("Town / village")
-        skin_type = st.selectbox("Skin type (how your skin reacts to sun)", SKIN_TYPES)
-        c1, c2, c3 = st.columns(3)
-        family = c1.selectbox("Family history of skin cancer", YNN)
-        prev = c2.selectbox("Had skin cancer before", YNN)
-        sun = c3.selectbox("Sun exposure", SUN)
-        allergies = st.text_input("Allergies or current skin medicines (optional)")
-        c1, c2 = st.columns(2)
-        em_name = c1.text_input("Emergency contact name (optional)")
-        em_phone = c2.text_input("Emergency contact phone (optional)")
-
-        consent = st.checkbox("I consent to my photographs and details being stored and processed for "
-                              "screening and reviewed by a doctor. I understand this is not a diagnosis.")
-        ok = st.form_submit_button("Create account", type="primary")
+        st.markdown("**About you**")
+        d = details_fields()
+        consent = st.checkbox("I agree that my photos and details are stored and used for my skin check, "
+                              "and that a doctor may review them. I understand this app does not give a diagnosis.")
+        ok = st.form_submit_button("Create my account", type="primary")
     if not ok:
         return
     errors = []
     ph = norm_phone(phone)
     if not name.strip():
-        errors.append("Full name is required.")
+        errors.append("Please enter your full name.")
     if not valid_phone(ph):
-        errors.append("Enter a valid 10-digit mobile number.")
+        errors.append("Please enter a valid 10-digit mobile number.")
     if len(pw) < 8:
-        errors.append("Password must be at least 8 characters.")
+        errors.append("The password must be at least 8 characters.")
     elif pw != pw2:
         errors.append("The two passwords do not match.")
+    if d["auto_send"] in ("email", "both") and "@" not in email:
+        errors.append("Add your email address, or choose a different way to get your report.")
     photo_file = up or cam
     if photo_file is None:
-        errors.append("A photograph is required.")
+        errors.append("Please add your photograph.")
     if not consent:
-        errors.append("Consent is required to continue.")
+        errors.append("Please tick the agreement box to continue.")
     if valid_phone(ph) and q("SELECT id FROM patients WHERE phone=?", (ph,), one=True):
-        errors.append("An account with this phone number already exists. Please log in.")
+        errors.append("This phone number already has an account. Please log in instead.")
     photo = None
     if photo_file is not None:
         try:
             photo = process_profile_photo(photo_file)
         except Exception:
-            errors.append("The photograph could not be read. Try a different image.")
+            errors.append("The photograph could not be read. Please try a different one.")
     if errors:
         for e in errors:
             st.error(e)
         return
+    row = dict(name=name.strip(), phone=ph, email=email.strip(), consent_at=now(), created_at=now(),
+               pw_hash=hash_password(pw), photo=photo, **d)
+    cols = list(row)
     try:
-        pid = q("""INSERT INTO patients(name,age,sex,phone,email,consent_at,created_at,pw_hash,photo,
-                   town,skin_type,family_history,prev_skin_cancer,sun_exposure,allergies,
-                   emergency_name,emergency_phone) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (name.strip(), int(age), sex, ph, email.strip(), now(), now(), hash_password(pw), photo,
-                 town.strip(), skin_type, family, prev, sun, allergies.strip(),
-                 em_name.strip(), norm_phone(em_phone)), commit=True)
+        pid = q(f"INSERT INTO patients({','.join(cols)}) VALUES({','.join('?' * len(cols))})",
+                tuple(row.values()), commit=True)
     except sqlite3.IntegrityError:
-        st.error("An account with this phone number already exists. Please log in.")
+        st.error("This phone number already has an account. Please log in instead.")
         return
     st.session_state["pid"] = pid
     st.rerun()
@@ -593,6 +653,169 @@ def concern_class(s):
     return top
 
 
+# ---------------- sending the report (email and SMS) ----------------
+REPORT_L = {
+    "en": {"title": "DermaCheck skin check report", "patient": "Patient", "date": "Date",
+           "level": "Risk level", "note": "Doctor's note", "pdf": "A PDF copy (in English) is attached."},
+    "ta": {"title": "DermaCheck தோல் பரிசோதனை அறிக்கை", "patient": "நோயாளி", "date": "தேதி",
+           "level": "ஆபத்து நிலை", "note": "மருத்துவரின் குறிப்பு", "pdf": "PDF நகல் (ஆங்கிலத்தில்) இணைக்கப்பட்டுள்ளது."},
+    "hi": {"title": "DermaCheck त्वचा जाँच रिपोर्ट", "patient": "मरीज़", "date": "तारीख़",
+           "level": "जोखिम स्तर", "note": "डॉक्टर का नोट", "pdf": "PDF प्रति (अंग्रेज़ी में) संलग्न है।"},
+    "te": {"title": "DermaCheck చర్మ పరీక్ష నివేదిక", "patient": "రోగి", "date": "తేదీ",
+           "level": "ప్రమాద స్థాయి", "note": "వైద్యుని గమనిక", "pdf": "PDF కాపీ (ఇంగ్లీష్‌లో) జతచేయబడింది."},
+    "ml": {"title": "DermaCheck ചർമ്മ പരിശോധന റിപ്പോർട്ട്", "patient": "രോഗി", "date": "തീയതി",
+           "level": "അപകടനില", "note": "ഡോക്ടറുടെ കുറിപ്പ്", "pdf": "PDF പകർപ്പ് (ഇംഗ്ലീഷിൽ) ഘടിപ്പിച്ചിരിക്കുന്നു."},
+}
+
+
+def ui_text(lang, key):
+    return UI.get(lang, {}).get(key) or UI["en"].get(key, key)
+
+
+def email_ready():
+    return all(secret(n) for n in ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD"))
+
+
+def sms_ready():
+    return all(secret(n) for n in ("TWILIO_SID", "TWILIO_TOKEN", "TWILIO_FROM"))
+
+
+def report_parts(p, s, lang):
+    R = REPORT_L.get(lang, REPORT_L["en"])
+    guide = GUIDE.get(lang, GUIDE["en"])[concern_class(s)]
+    key = s["triage"]
+    status = ui_text(lang, "approved") if s["status"] == "Approved" else ui_text(lang, "prelim")
+    return R, guide, key, status
+
+
+def report_html(p, s, lang):
+    R, guide, key, status = report_parts(p, s, lang)
+    e = _html.escape
+    steps = "".join(f"<li>{e(x)}</li>" for x in guide["steps"])
+    note = f"<p><b>{e(R['note'])}:</b> {e(s['doctor_note'])}</p>" if s["doctor_note"] else ""
+    return (f"<div style='font-family:Arial,Helvetica,sans-serif;max-width:560px'>"
+            f"<h2 style='color:#0F766E'>{e(R['title'])}</h2>"
+            f"<p>{e(R['patient'])}: <b>{e(p['name'])}</b><br>{e(R['date'])}: {e(s['created_at'])}</p>"
+            f"<p style='background:{COLORS[key]};color:white;display:inline-block;padding:6px 14px;"
+            f"border-radius:20px'><b>{e(R['level'])}: {e(ui_text(lang, 'lbl_' + key))}</b></p>"
+            f"<p>{e(ui_text(lang, 'msg_' + key))}</p><p><i>{e(status)}</i></p>{note}"
+            f"<h3>{e(guide['name'])}</h3><p>{e(guide['what'])}</p>"
+            f"<h4>{e(ui_text(lang, 'h_steps'))}</h4><ol>{steps}</ol>"
+            f"<p style='color:#555'>{e(ui_text(lang, 'not_dx'))}</p>"
+            f"<p style='color:#555'>{e(R['pdf'])}</p></div>")
+
+
+def report_text(p, s, lang):
+    R, guide, key, status = report_parts(p, s, lang)
+    lines = [R["title"], f"{R['patient']}: {p['name']}   {R['date']}: {s['created_at']}",
+             f"{R['level']}: {ui_text(lang, 'lbl_' + key)}", ui_text(lang, "msg_" + key), status, "",
+             guide["name"], guide["what"], "", ui_text(lang, "h_steps")]
+    lines += [f"{n}. {x}" for n, x in enumerate(guide["steps"], 1)]
+    if s["doctor_note"]:
+        lines += ["", f"{R['note']}: {s['doctor_note']}"]
+    lines += ["", ui_text(lang, "not_dx")]
+    return "\n".join(lines)
+
+
+def report_sms(p, s, lang):
+    R, guide, key, status = report_parts(p, s, lang)
+    first = guide["steps"][0] if guide["steps"] else ""
+    return (f"DermaCheck: {R['level']}: {ui_text(lang, 'lbl_' + key)}. {ui_text(lang, 'msg_' + key)} "
+            f"{first} {status}")[:600]
+
+
+def send_email(to, subject, html_body, text_body, pdf_bytes, filename):
+    import smtplib, ssl
+    from email.message import EmailMessage
+    host, user, pwd = secret("SMTP_HOST"), secret("SMTP_USER"), secret("SMTP_PASSWORD")
+    port = int(secret("SMTP_PORT", 587))
+    msg = EmailMessage()
+    msg["Subject"], msg["To"] = subject, to
+    msg["From"] = secret("SMTP_FROM", user)
+    msg.set_content(text_body)
+    msg.add_alternative(html_body, subtype="html")
+    if pdf_bytes:
+        msg.add_attachment(pdf_bytes, maintype="application", subtype="pdf", filename=filename)
+    ctx = ssl.create_default_context()
+    if port == 465:
+        with smtplib.SMTP_SSL(host, port, context=ctx, timeout=30) as srv:
+            srv.login(user, pwd)
+            srv.send_message(msg)
+    else:
+        with smtplib.SMTP(host, port, timeout=30) as srv:
+            srv.starttls(context=ctx)
+            srv.login(user, pwd)
+            srv.send_message(msg)
+
+
+def send_sms(phone10, body):
+    r = requests.post(
+        f"https://api.twilio.com/2010-04-01/Accounts/{secret('TWILIO_SID')}/Messages.json",
+        data={"To": country_code() + phone10, "From": secret("TWILIO_FROM"), "Body": body},
+        auth=(secret("TWILIO_SID"), secret("TWILIO_TOKEN")), timeout=20)
+    r.raise_for_status()
+
+
+def channels_for(auto):
+    return {"email": ["email"], "sms": ["sms"], "both": ["email", "sms"]}.get(auto or "none", [])
+
+
+def deliver_report(p, s, lang, channels):
+    """Sends a report to the patient's OWN email / phone only. Returns [(channel, ok, message)]."""
+    out = []
+    for ch in channels:
+        if ch == "email":
+            if not p["email"]:
+                out.append(("Email", False, "There is no email address on your profile."))
+            elif not email_ready():
+                out.append(("Email", False, "Email sending is not switched on yet. Please download the PDF instead."))
+            else:
+                try:
+                    R = REPORT_L.get(lang, REPORT_L["en"])
+                    try:
+                        pdf = make_pdf(p, s)
+                    except Exception:
+                        pdf = None
+                    send_email(p["email"], f"{R['title']} - {s['created_at'][:10]}", report_html(p, s, lang),
+                               report_text(p, s, lang), pdf, f"DermaCheck_DC-{s['id']:05d}.pdf")
+                    out.append(("Email", True, f"Report sent to {p['email']}."))
+                except Exception as ex:
+                    out.append(("Email", False, f"The email could not be sent ({type(ex).__name__})."))
+        elif ch == "sms":
+            if not sms_ready():
+                out.append(("SMS", False, "SMS sending is not switched on yet. Please download the PDF instead."))
+            else:
+                try:
+                    send_sms(p["phone"], report_sms(p, s, lang))
+                    out.append(("SMS", True, f"Summary sent to {country_code()}{p['phone']}."))
+                except Exception as ex:
+                    out.append(("SMS", False, f"The SMS could not be sent ({type(ex).__name__})."))
+    return out
+
+
+def show_delivery(results):
+    for ch, ok, msg in results:
+        (st.success if ok else st.warning)(msg)
+
+
+def send_report_ui(p, s, ctx):
+    with st.expander("Send this report to me"):
+        codes = list(LANGS)
+        k = f"{ctx}{s['id']}"
+        lang = st.selectbox("Language", codes, index=pick(codes, p["report_lang"] or "en"),
+                            format_func=lambda c: LANGS[c][2], key=f"sl_{k}")
+        opts = []
+        if p["email"]:
+            opts.append(f"Email ({p['email']})")
+        opts.append(f"SMS ({country_code()} {p['phone']})")
+        chosen = st.multiselect("Send it to", opts, default=opts[:1], key=f"sc_{k}")
+        st.caption("Reports are only sent to the email address and phone number on your own profile.")
+        if st.button("Send now", key=f"sn_{k}", disabled=not chosen):
+            chans = ["email" if c.startswith("Email") else "sms" for c in chosen]
+            with st.spinner("Sending..."):
+                show_delivery(deliver_report(p, s, lang, chans))
+
+
 def show_result(sid, ctx=""):
     me = st.session_state.get("pid")
     if not me:
@@ -615,10 +838,8 @@ def show_result(sid, ctx=""):
     gkey = concern_class(s)
     guide = GUIDE.get(lang, GUIDE["en"])[gkey]
     if gkey in CLASSES:
-        pr = json.loads(s["probs"])
         title = t("finding") if gkey == s["top_class"] else t("main_concern")
         st.markdown(f"### {title}: {guide['name']}")
-        st.caption(f"{pr[CLASSES.index(gkey)]:.0%}")
     else:
         st.markdown(f"### {guide['name']}")
     st.markdown(f"**{t('h_what')}**")
@@ -627,20 +848,7 @@ def show_result(sid, ctx=""):
     for n, step in enumerate(guide["steps"], 1):
         st.write(f"{n}. {step}")
     st.info(t("not_dx"))
-
-    c1, c2, c3 = st.columns(3)
-    c1.metric(t("m_binary"), f"{s['p_cancer']:.0%}")
-    if s["mal"] is not None:
-        c2.metric(t("m_mal"), f"{s['mal']:.0%}")
-        c3.metric(t("m_class"), FULL[s["top_class"]])
-        pr = json.loads(s["probs"])
-        dfp = pd.DataFrame({"Class": [FULL[c] for c in CLASSES],
-                            "Probability": pr}).sort_values("Probability")
-        fig = px.bar(dfp, x="Probability", y="Class", orientation="h", range_x=[0, 1],
-                     text=dfp["Probability"].map(lambda v: f"{v:.0%}"))
-        fig.update_layout(height=320, margin=dict(l=0, r=0, t=10, b=0))
-        st.plotly_chart(fig, key=f"bar{ctx}{sid}")
-        st.caption(f"EfficientNet: {FULL[s['eff_class']]}  |  ResNet18: {FULL[s['res_class']]}")
+    st.caption("Want to speak to a doctor about this? Open the **Doctor** tab and ask for a call-back.")
 
     b1, b2 = st.columns(2)
     try:
@@ -658,7 +866,24 @@ def show_result(sid, ctx=""):
             st.audio(audio, format="audio/mp3")
         else:
             st.warning("Voice output is unavailable right now.")
+    send_report_ui(p, s, ctx)
+
+    with st.expander("Technical details (mainly for doctors)"):
+        c1, c2, c3 = st.columns(3)
+        c1.metric(t("m_binary"), f"{s['p_cancer']:.0%}")
+        if s["mal"] is not None:
+            c2.metric(t("m_mal"), f"{s['mal']:.0%}")
+            c3.metric(t("m_class"), FULL[s["top_class"]])
+            pr = json.loads(s["probs"])
+            dfp = pd.DataFrame({"Class": [FULL[c] for c in CLASSES],
+                                "Probability": pr}).sort_values("Probability")
+            fig = px.bar(dfp, x="Probability", y="Class", orientation="h", range_x=[0, 1],
+                         text=dfp["Probability"].map(lambda v: f"{v:.0%}"))
+            fig.update_layout(height=320, margin=dict(l=0, r=0, t=10, b=0))
+            st.plotly_chart(fig, key=f"bar{ctx}{sid}")
+            st.caption(f"EfficientNet: {FULL[s['eff_class']]}  |  ResNet18: {FULL[s['res_class']]}")
     show_comparison(s, ctx)
+
 
 RANK = {"ROUTINE": 0, "INCONCLUSIVE": 1, "SOON": 2, "URGENT": 3}
 
@@ -673,8 +898,8 @@ def area_timeline(area_id, pid, key):
     if len(rows) < 2:
         return
     df = pd.DataFrame([dict(r) for r in rows]).rename(
-        columns={"created_at": "Date", "p_cancer": "Cancer probability (stage 1)",
-                 "mal": "Malignant-group score (stage 2)"})
+        columns={"created_at": "Date", "p_cancer": "AI concern score",
+                 "mal": "Detailed risk score"})
     long = df.melt("Date", var_name="Score", value_name="Value").dropna()
     fig = px.line(long, x="Date", y="Value", color="Score", markers=True, range_y=[0, 1])
     fig.update_layout(height=280, margin=dict(l=0, r=0, t=10, b=0), yaxis_tickformat=".0%",
@@ -691,12 +916,12 @@ def show_comparison(s, ctx=""):
     if area is None:
         return
     st.divider()
-    st.markdown(f"### Change tracking: {area['label']} ({area['body_site']})")
+    st.markdown(f"### How this spot has changed: {area['label']} ({area['body_site']})")
     prev = q("SELECT * FROM screenings WHERE area_id=? AND patient_id=? AND id<? "
              "ORDER BY id DESC LIMIT 1", (s["area_id"], s["patient_id"], s["id"]), one=True)
     if prev is None:
-        st.info("This is the first screening saved for this area. Screen the same area again in "
-                "a few weeks and DermaCheck will compare the two photos and scores.")
+        st.info("This is the first check saved for this spot. Check the same spot again in a few weeks "
+                "and DermaCheck will compare the two photos for you.")
         return
 
     days = (parse_dt(s["created_at"]) - parse_dt(prev["created_at"])).days
@@ -706,36 +931,32 @@ def show_comparison(s, ctx=""):
 
     dp = s["p_cancer"] - prev["p_cancer"]
     dm = (s["mal"] - prev["mal"]) if (s["mal"] is not None and prev["mal"] is not None) else None
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Time between photos", f"{days} day{'s' if days != 1 else ''}")
-    m2.metric("Cancer probability", f"{s['p_cancer']:.0%}", f"{dp * 100:+.0f} points", delta_color="inverse")
-    if dm is not None:
-        m3.metric("Malignant-group score", f"{s['mal']:.0%}", f"{dm * 100:+.0f} points", delta_color="inverse")
-    else:
-        m3.metric("Malignant-group score", "n/a", help="Stage 2 did not run on one of the two screenings.")
     psz, nsz = prev["size_mm"] or 0, s["size_mm"] or 0
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Time between photos", f"{days} day{'s' if days != 1 else ''}")
+    m2.metric("AI concern score", f"{s['p_cancer']:.0%}", f"{dp * 100:+.0f} points", delta_color="inverse")
     if psz > 0 and nsz > 0:
-        m4.metric("Size you entered", f"{nsz:g} mm", f"{nsz - psz:+g} mm", delta_color="inverse")
+        m3.metric("Size you entered", f"{nsz:g} mm", f"{nsz - psz:+g} mm", delta_color="inverse")
     else:
-        m4.metric("Size you entered", f"{nsz:g} mm" if nsz else "not entered")
+        m3.metric("Size you entered", f"{nsz:g} mm" if nsz else "not entered")
 
     signals = []
     if RANK[s["triage"]] > RANK[prev["triage"]]:
-        signals.append(f"The priority level went up, from {prev['triage']} to {s['triage']}.")
+        signals.append(f"The risk level went up, from {prev['triage']} to {s['triage']}.")
     if dp >= 0.15:
-        signals.append(f"The stage 1 cancer probability rose by {dp * 100:.0f} points.")
+        signals.append(f"The AI concern score went up by {dp * 100:.0f} points.")
     if dm is not None and dm >= 0.10:
-        signals.append(f"The malignant-group score rose by {dm * 100:.0f} points.")
+        signals.append(f"The detailed risk score went up by {dm * 100:.0f} points.")
     if (s["abcde"] or 0) > (prev["abcde"] or 0):
         signals.append(f"You reported more ABCDE warning signs ({prev['abcde']} before, {s['abcde']} now).")
     if psz > 0 and nsz > 0 and (nsz - psz >= 1 or nsz >= psz * 1.2):
         signals.append(f"The size you entered grew from {psz:g} mm to {nsz:g} mm.")
     if signals:
-        st.warning("**Possible change since the last screening.** Please show this area to a dermatologist.")
+        st.warning("**This spot may have changed since your last check.** Please show it to a skin doctor.")
         for x in signals:
             st.write("- " + x)
     else:
-        st.success("No marked change in the AI scores since the previous screening.")
+        st.success("No big change since your previous check.")
     st.caption("Scores can shift with lighting, distance and focus, so compare the two photos yourself too. "
                "This is not a diagnosis. Any spot that grows, changes colour, bleeds or itches needs a "
                "dermatologist, whatever the scores say.")
@@ -746,26 +967,24 @@ def show_comparison(s, ctx=""):
 def page_home():
     p = current_patient()
     if p is None:
-        left, right = st.columns([3, 2])
-        with right:
-            auth_tabs()
-        with left:
-            st.markdown("### How it works")
-            steps = [("1. Register", "Create an account with your phone number, a password and your photo."),
-                     ("2. Screen a skin area", "Upload a close-up of one lesion. It passes an automatic image check."),
-                     ("3. AI screening", "A binary model screens first. Two 7-class models look at flagged images."),
-                     ("4. Track changes", "Each skin area keeps its own history, so new photos are compared with the last one."),
-                     ("5. Doctor review", "A doctor confirms the result before it is treated as final.")]
-            for h, b_ in steps:
-                st.markdown(f"<div class='card' style='margin-bottom:.5rem'><b>{h}</b><br>{b_}</div>",
-                            unsafe_allow_html=True)
+        st.markdown("## Welcome to DermaCheck")
+        st.write("Check a spot on your skin, keep a record of how it changes, and ask a doctor to look at it.")
+        auth_tabs()
+        with st.expander("How does it work?"):
+            for h, b_ in [("1. Create an account", "Use your mobile number, a password and your photo."),
+                          ("2. Check a spot", "Take a close-up photo of one spot. The app tells you how urgent it looks."),
+                          ("3. Keep track", "Check the same spot again later. The app shows what changed."),
+                          ("4. Talk to a doctor", "Ask for a call-back. A doctor reviews your result."),
+                          ("5. Get your report", "Download it, or get it by email or SMS in your own language.")]:
+                st.markdown(f"**{h}** - {b_}")
         st.info(t("disclaimer"))
         return
-    st.success(f"Welcome back, {p['name']}. Open the Dashboard to screen a skin area, see your history or edit your profile.")
-    st.markdown("### Features")
-    st.write("Individual patient accounts, image-quality check, ABCDE questionnaire, priority levels, "
-             "skin-area tracking with change comparison, PDF report, five languages with voice, "
-             "doctor review, assistant, and a hospital finder.")
+    st.success(f"Welcome back, {p['name']}. Open **Dashboard** to check a spot, see your past checks "
+               "or update your profile.")
+    st.markdown("### What you can do here")
+    st.write("Check a skin spot with your camera, track changes in the same spot over time, "
+             "download or receive your report in your language, listen to the result, "
+             "ask a doctor to call you, and find a hospital near you.")
     st.info(t("disclaimer"))
 
 
@@ -775,7 +994,7 @@ def abcde_form():
              "Colour: more than one colour (brown, black, red, white, blue)",
              "Diameter: bigger than about 6 mm (a pencil eraser)",
              "Evolving: it changed in size, shape or colour, or itches or bleeds"]
-    with st.expander("ABCDE questionnaire (improves the priority level)"):
+    with st.expander("A few questions about your spot (makes the result more reliable)"):
         return sum(st.checkbox(txt, key=f"abcde{n}") for n, txt in enumerate(items))
 
 
@@ -785,43 +1004,42 @@ def page_screen(ctx="s"):
         return
     st.info(f"👤 {p['name']}  |  Age {p['age']}  |  {p['sex']}")
 
-    # --- which skin area is this photo of?
+    # --- which spot is this photo of?
     areas = q("SELECT * FROM skin_areas WHERE patient_id=? ORDER BY id DESC", (p["id"],))
     by_id = {a["id"]: a for a in areas}
     area_id = st.selectbox(
-        "Skin area being screened", [0] + list(by_id), key=f"{ctx}_area",
-        format_func=lambda i: "➕ A new skin area" if i == 0 else f"{by_id[i]['label']} ({by_id[i]['body_site']})")
+        "Which spot are you checking?", [0] + list(by_id), key=f"{ctx}_area",
+        format_func=lambda i: "➕ A new spot" if i == 0 else f"{by_id[i]['label']} ({by_id[i]['body_site']})")
     new_label = new_site = None
     if area_id == 0:
         c1, c2 = st.columns(2)
-        new_label = c1.text_input("Give this area a name", placeholder="e.g. Mole on left forearm",
+        new_label = c1.text_input("Give this spot a name", placeholder="e.g. Mole on left forearm",
                                   max_chars=60, key=f"{ctx}_lbl")
-        new_site = c2.selectbox("Body site", SITES, key=f"{ctx}_site")
+        new_site = c2.selectbox("Where on your body?", SITES, key=f"{ctx}_site")
     else:
         last = q("SELECT created_at,triage,thumb FROM screenings WHERE area_id=? AND patient_id=? "
                  "ORDER BY id DESC LIMIT 1", (area_id, p["id"]), one=True)
         if last:
             c1, c2 = st.columns([1, 4])
             c1.image(last["thumb"], width=110)
-            c2.write(f"Last screened on **{last['created_at']}** with priority **{last['triage']}**. "
-                     "The new photo will be compared with this one. Try to use similar lighting and distance.")
+            c2.write(f"You last checked this spot on **{last['created_at']}**. The new photo will be "
+                     "compared with it, so try to use similar light and distance.")
         else:
-            st.caption("No screening has been saved for this area yet.")
-    size_mm = st.number_input("Approximate width of the spot in mm (optional, 0 = not measured)",
-                              0.0, 100.0, 0.0, 0.5, key=f"{ctx}_size")
+            st.caption("You have not saved a check for this spot yet.")
+    c1, c2 = st.columns(2)
+    duration = c1.selectbox("How long have you noticed it?", DURATIONS, key=f"{ctx}_dur")
+    size_mm = c2.number_input("About how wide is it, in mm? (optional)", 0.0, 100.0, 0.0, 0.5, key=f"{ctx}_size")
+    symptoms = st.multiselect("Does the spot do any of these?", SYMPTOMS, key=f"{ctx}_sym")
+    bin_thr, force2 = BIN_THRESHOLD, False
 
-    with st.expander("Screening settings"):
-        bin_thr = st.slider("Binary threshold (P(cancer))", 0.05, 0.9, BIN_THRESHOLD, 0.05, key=f"{ctx}_thr")
-        force2 = st.checkbox("Always run the 7-class models (safer)", value=False, key=f"{ctx}_f2")
-
-    tab_up, tab_cam = st.tabs(["Upload lesion photo", "Use camera"])
+    tab_up, tab_cam = st.tabs(["Upload a photo of the spot", "Use camera"])
     with tab_up:
-        f1 = st.file_uploader("Skin lesion image", type=["jpg", "jpeg", "png"], key=f"{ctx}_up")
+        f1 = st.file_uploader("Photo of the spot", type=["jpg", "jpeg", "png"], key=f"{ctx}_up")
     with tab_cam:
-        f2 = st.camera_input("Take a photo of the lesion", key=f"{ctx}_cam")
+        f2 = st.camera_input("Take a photo of the spot", key=f"{ctx}_cam")
     file = f1 or f2
     if not file:
-        st.write("Upload or capture a close-up photo of one skin lesion to begin.")
+        st.write("Upload or take a close-up photo of one spot on your skin to begin.")
         return
 
     img = ImageOps.exif_transpose(Image.open(file)).convert("RGB")
@@ -829,23 +1047,24 @@ def page_screen(ctx="s"):
     if st.session_state.get("key") != key:
         st.session_state["key"] = key
         st.session_state.pop("scr_id", None)
+        st.session_state.pop("send_msgs", None)
 
     c1, c2 = st.columns([1, 2])
-    c1.image(img, caption="Your image", width="stretch")
+    c1.image(img, caption="Your photo", width="stretch")
     with c2:
         problems, warnings = check_image(img)
         for msg in warnings:
             st.warning(msg)
         for msg in problems:
             st.error(msg)
-        confirmed = st.checkbox("This is a close-up photo of one skin lesion", key=f"{ctx}_conf")
+        confirmed = st.checkbox("This is a close-up photo of one spot on my skin", key=f"{ctx}_conf")
         flags = abcde_form()
         need_name = area_id == 0 and not (new_label or "").strip()
         if need_name:
-            st.caption("Name the new skin area above to enable Analyse.")
-        if st.button("Analyse", type="primary", key=f"{ctx}_go",
+            st.caption("Give the spot a name above to continue.")
+        if st.button("Check my skin", type="primary", key=f"{ctx}_go",
                      disabled=bool(problems) or not confirmed or need_name):
-            with st.spinner("Analysing... the first run loads the models and takes longer"):
+            with st.spinner("Checking... the first time can take a minute"):
                 r = analyse(img, bin_thr, force2)
                 r["triage"] = triage_key(r, flags)
                 r["abcde"] = flags
@@ -854,12 +1073,18 @@ def page_screen(ctx="s"):
                     aid = q("INSERT INTO skin_areas(patient_id,label,body_site,created_at) VALUES(?,?,?,?)",
                             (p["id"], new_label.strip(), new_site, now()), commit=True)
                 elif aid not in by_id:   # never save into someone else's area
-                    st.error("That skin area does not belong to your account.")
+                    st.error("That spot does not belong to your account.")
                     return
-                st.session_state["scr_id"] = save_screening(
-                    p["id"], r, img, aid, float(size_mm) if size_mm else None)
+                sid = save_screening(p["id"], r, img, aid, float(size_mm) if size_mm else None,
+                                     duration, ", ".join(symptoms))
+                st.session_state["scr_id"] = sid
+                if channels_for(p["auto_send"]):
+                    s_new = q("SELECT * FROM screenings WHERE id=?", (sid,), one=True)
+                    st.session_state["send_msgs"] = deliver_report(
+                        p, s_new, p["report_lang"] or "en", channels_for(p["auto_send"]))
     if st.session_state.get("scr_id"):
         st.divider()
+        show_delivery(st.session_state.get("send_msgs", []))
         show_result(st.session_state["scr_id"], ctx)
 
 
@@ -867,12 +1092,12 @@ def page_history(ctx="h"):
     p = require_login()
     if p is None:
         return
-    st.subheader(f"Screening history for {p['name']}")
+    st.subheader(f"Your past checks, {p['name']}")
     areas = q("SELECT * FROM skin_areas WHERE patient_id=? ORDER BY id DESC", (p["id"],))
     by_id = {a["id"]: a for a in areas}
     total = q("SELECT COUNT(*) c FROM screenings WHERE patient_id=?", (p["id"],), one=True)["c"]
     if not total:
-        st.write("No screenings yet. Use the Screening tab to add your first one.")
+        st.write("You have not checked anything yet. Use the New screening tab to check your first spot.")
         return
     unassigned = q("SELECT COUNT(*) c FROM screenings WHERE patient_id=? AND area_id IS NULL",
                    (p["id"],), one=True)["c"]
@@ -880,9 +1105,9 @@ def page_history(ctx="h"):
 
     def fmt(o):
         if o == "all":
-            return "All skin areas"
+            return "All my spots"
         if o == "none":
-            return "Older screenings without a skin area"
+            return "Older checks (no spot name)"
         return f"{by_id[o]['label']} ({by_id[o]['body_site']})"
 
     choice = st.selectbox("Show", options, format_func=fmt, key=f"{ctx}_filter")
@@ -897,7 +1122,8 @@ def page_history(ctx="h"):
     rows = q(sql + " ORDER BY id DESC", tuple(params))
     for r in rows:
         where = f"  |  {by_id[r['area_id']]['label']}" if r["area_id"] in by_id else ""
-        with st.expander(f"DC-{r['id']:05d}  |  {r['created_at']}  |  {r['triage']}  |  {r['status']}{where}"):
+        state = "Doctor reviewed" if r["status"] == "Approved" else "Waiting for doctor"
+        with st.expander(f"{r['created_at']}  |  {t('lbl_' + r['triage'])}  |  {state}{where}"):
             show_result(r["id"], ctx)
 
 
@@ -906,32 +1132,23 @@ def profile_tab(p):
     if p["photo"]:
         c1.image(p["photo"], width=160)
     with c2:
-        st.write(f"**{p['name']}**  |  Phone {p['phone']}  |  {p['email'] or 'no email'}")
-        st.write(f"Age {p['age']}  |  {p['sex']}  |  {p['town'] or 'town not given'}")
-        st.write(f"Skin type: {p['skin_type'] or 'not given'}")
-        st.write(f"Family history of skin cancer: {p['family_history'] or 'not given'}  |  "
-                 f"Had skin cancer before: {p['prev_skin_cancer'] or 'not given'}  |  "
-                 f"Sun exposure: {p['sun_exposure'] or 'not given'}")
+        st.write(f"**{p['name']}**  |  Mobile {p['phone']}  |  {p['email'] or 'no email added'}")
+        st.write(f"Age {p['age']}  |  {p['sex']}  |  {p['town'] or 'town not given'}  |  "
+                 f"Blood group {p['blood_group'] or 'not known'}")
+        st.write(f"Height {p['height_cm'] or '-'} cm  |  Weight {p['weight_kg'] or '-'} kg  |  "
+                 f"BMI {bmi_text(p['height_cm'], p['weight_kg'])}")
+        st.write(f"Health conditions: {p['conditions'] or 'none given'}")
+        st.write(f"Skin and sun: {p['skin_type'] or 'not given'}  |  Family skin cancer: "
+                 f"{p['family_history'] or 'not given'}  |  Had skin cancer: {p['prev_skin_cancer'] or 'not given'}")
         st.write(f"Allergies / medicines: {p['allergies'] or 'none given'}")
         st.write(f"Emergency contact: {p['emergency_name'] or 'none given'} {p['emergency_phone'] or ''}")
-        st.caption(f"Registered on {p['created_at']}")
+        st.write(f"Report language: {LANGS.get(p['report_lang'] or 'en', LANGS['en'])[2]}  |  "
+                 f"Automatic sending: {({v: k for k, v in AUTO.items()}).get(p['auto_send'] or 'none')}")
 
     with st.expander("Edit my details"):
         with st.form("edit_profile"):
             email = st.text_input("Email", value=p["email"] or "")
-            c1, c2, c3 = st.columns(3)
-            age = c1.number_input("Age", 1, 120, int(p["age"] or 30))
-            sex = c2.selectbox("Sex", ["Female", "Male", "Other"], index=pick(["Female", "Male", "Other"], p["sex"]))
-            town = c3.text_input("Town / village", value=p["town"] or "")
-            skin_type = st.selectbox("Skin type", SKIN_TYPES, index=pick(SKIN_TYPES, p["skin_type"]))
-            c1, c2, c3 = st.columns(3)
-            family = c1.selectbox("Family history of skin cancer", YNN, index=pick(YNN, p["family_history"]))
-            prev = c2.selectbox("Had skin cancer before", YNN, index=pick(YNN, p["prev_skin_cancer"]))
-            sun = c3.selectbox("Sun exposure", SUN, index=pick(SUN, p["sun_exposure"]))
-            allergies = st.text_input("Allergies or current skin medicines", value=p["allergies"] or "")
-            c1, c2 = st.columns(2)
-            em_name = c1.text_input("Emergency contact name", value=p["emergency_name"] or "")
-            em_phone = c2.text_input("Emergency contact phone", value=p["emergency_phone"] or "")
+            d = details_fields(p)
             new_photo = st.file_uploader("Replace my photograph (optional)", type=["jpg", "jpeg", "png"],
                                          key="edit_photo")
             saved = st.form_submit_button("Save changes", type="primary")
@@ -943,11 +1160,12 @@ def profile_tab(p):
                 except Exception:
                     st.error("The photograph could not be read.")
                     return
-            q("""UPDATE patients SET email=?, age=?, sex=?, town=?, skin_type=?, family_history=?,
-                 prev_skin_cancer=?, sun_exposure=?, allergies=?, emergency_name=?, emergency_phone=?,
-                 photo=? WHERE id=?""",
-              (email.strip(), int(age), sex, town.strip(), skin_type, family, prev, sun,
-               allergies.strip(), em_name.strip(), norm_phone(em_phone), photo, p["id"]), commit=True)
+            if d["auto_send"] in ("email", "both") and "@" not in email:
+                st.error("Add your email address, or choose a different way to get your report.")
+                return
+            row = dict(email=email.strip(), photo=photo, **d)
+            q(f"UPDATE patients SET {', '.join(k + '=?' for k in row)} WHERE id=?",
+              tuple(row.values()) + (p["id"],), commit=True)
             st.success("Saved.")
             st.rerun()
 
@@ -955,7 +1173,7 @@ def profile_tab(p):
         with st.form("change_pw"):
             old = st.text_input("Current password", type="password")
             new = st.text_input("New password (at least 8 characters)", type="password")
-            new2 = st.text_input("Confirm new password", type="password")
+            new2 = st.text_input("Type the new password again", type="password")
             go = st.form_submit_button("Change password")
         if go:
             if not (p["pw_hash"] and verify_password(old, p["pw_hash"])):
@@ -974,14 +1192,14 @@ def overview_tab(p):
              "WHERE patient_id=? ORDER BY id DESC", (p["id"],))
     areas = q("SELECT * FROM skin_areas WHERE patient_id=? ORDER BY id DESC", (p["id"],))
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Screenings", len(rows))
-    m2.metric("Skin areas tracked", len(areas))
+    m1.metric("Checks done", len(rows))
+    m2.metric("Spots you track", len(areas))
     m3.metric("Waiting for doctor", sum(1 for r in rows if r["status"] == "Pending review"))
-    m4.metric("Last screening", rows[0]["created_at"][:10] if rows else "none yet")
+    m4.metric("Last check", rows[0]["created_at"][:10] if rows else "none yet")
     if not rows:
-        st.info("You have not screened anything yet. Open the **New screening** tab to start.")
+        st.info("You have not checked anything yet. Open the **New screening** tab to start.")
         return
-    st.markdown("#### Your skin areas")
+    st.markdown("#### Your spots")
     table = []
     for a in areas:
         sc = [r for r in rows if r["area_id"] == a["id"]]
@@ -989,10 +1207,10 @@ def overview_tab(p):
             continue
         flag = ""
         if len(sc) >= 2 and RANK[sc[0]["triage"]] > RANK[sc[1]["triage"]]:
-            flag = "Priority went up"
-        table.append({"Area": f"{a['label']} ({a['body_site']})", "Screenings": len(sc),
-                      "Last screened": sc[0]["created_at"], "Latest priority": sc[0]["triage"],
-                      "Change": flag or ("-" if len(sc) < 2 else "No priority change")})
+            flag = "Risk level went up"
+        table.append({"Spot": f"{a['label']} ({a['body_site']})", "Checks": len(sc),
+                      "Last checked": sc[0]["created_at"], "Latest risk level": sc[0]["triage"],
+                      "Change": flag or ("-" if len(sc) < 2 else "No change in risk level")})
     if table:
         st.dataframe(pd.DataFrame(table), hide_index=True)
     notes = [r for r in rows if r["status"] == "Approved" and r["doctor_note"]]
@@ -1183,28 +1401,142 @@ def page_hospitals():
 
 
 # ---------------- doctor page ----------------
-def page_doctor():
-    st.subheader("Doctor review")
+def tel_link(phone10):
+    return f"tel:{country_code()}{phone10}"
+
+
+def patient_summary(p):
+    st.write(f"**{p['name']}**, age {p['age']}, {p['sex']}  |  Mobile: [{p['phone']}]({tel_link(p['phone'])})")
+    st.write(f"Height {p['height_cm'] or '-'} cm, weight {p['weight_kg'] or '-'} kg, BMI "
+             f"{bmi_text(p['height_cm'], p['weight_kg'])}, blood group {p['blood_group'] or '-'}")
+    st.write(f"Conditions: {p['conditions'] or 'none given'}  |  Allergies / medicines: {p['allergies'] or 'none given'}")
+    st.write(f"Skin: {p['skin_type'] or '-'}  |  Family skin cancer: {p['family_history'] or '-'}  |  "
+             f"Had skin cancer: {p['prev_skin_cancer'] or '-'}  |  Sun: {p['sun_exposure'] or '-'}")
+
+
+def patient_consult_ui():
+    st.markdown("### Talk to a doctor")
+    phone = secret("DOCTOR_PHONE")
+    who = secret("DOCTOR_NAME", "the clinic")
+    if phone:
+        st.markdown(f"To speak to {who} now, call: **[{phone}](tel:{phone})**")
+    else:
+        st.caption("The clinic's phone number has not been added yet. You can still ask for a call-back below.")
+    p = require_login()
+    if p is None:
+        return
+    rows = q("SELECT id,created_at,triage FROM screenings WHERE patient_id=? ORDER BY id DESC LIMIT 10", (p["id"],))
+    opts = [0] + [r["id"] for r in rows]
+    lab = {r["id"]: f"{r['created_at']} ({t('lbl_' + r['triage'])})" for r in rows}
+    open_n = q("SELECT COUNT(*) c FROM consults WHERE patient_id=? AND status='Open'", (p["id"],), one=True)["c"]
+    st.markdown("#### Ask a doctor to call you")
+    if open_n >= 3:
+        st.info("You already have 3 requests waiting. Please wait for the doctor to reply.")
+    else:
+        with st.form("consult_form"):
+            sid = st.selectbox("Is this about one of your checks?", opts,
+                               format_func=lambda i: "No, a general question" if i == 0 else lab[i])
+            msg = st.text_area("What would you like to ask the doctor?", max_chars=600)
+            when = st.selectbox("Best time to call you", ["Morning", "Afternoon", "Evening", "Any time"])
+            st.caption(f"The doctor will call {country_code()} {p['phone']}.")
+            go = st.form_submit_button("Request a call-back", type="primary")
+        if go:
+            q("INSERT INTO consults(patient_id,screening_id,message,preferred_time,status,created_at,updated_at) "
+              "VALUES(?,?,?,?,?,?,?)", (p["id"], sid or None, msg.strip(), when, "Open", now(), now()), commit=True)
+            st.success("Your request was sent. A doctor will call you.")
+            st.rerun()
+    mine = q("SELECT * FROM consults WHERE patient_id=? ORDER BY id DESC", (p["id"],))
+    if mine:
+        st.markdown("#### Your requests")
+        names = {"Open": "Waiting for the doctor", "Called": "The doctor has called you", "Closed": "Finished"}
+        for c in mine:
+            with st.expander(f"{c['created_at']}  |  {names.get(c['status'], c['status'])}"):
+                st.write(c["message"] or "(no message)")
+                st.caption(f"Best time: {c['preferred_time']}")
+                if c["doctor_reply"]:
+                    st.success("Doctor's reply: " + c["doctor_reply"])
+
+
+def doctor_login():
     code = secret("DOCTOR_PASSCODE")
     if not code:
-        st.info("Doctor access is disabled. The app owner must add DOCTOR_PASSCODE in the app Secrets.")
+        st.info("Doctor login is switched off. The app owner turns it on by adding a line "
+                "`DOCTOR_PASSCODE = \"choose-a-passcode\"` in the app's Secrets "
+                "(Streamlit Cloud: Manage app > Settings > Secrets).")
         return
-    if not st.session_state.get("doc_ok"):
+    if st.session_state.get("doc_fail", 0) >= 5:
+        st.error("Too many wrong passcodes. Reload the page and try again later.")
+        return
+    with st.form("doc_login"):
         entered = st.text_input("Doctor passcode", type="password")
-        if st.button("Enter") and entered == str(code):
+        ok = st.form_submit_button("Enter")
+    if ok:
+        if hmac.compare_digest(entered.encode(), str(code).encode()):
             st.session_state["doc_ok"] = True
             st.rerun()
-        elif entered:
-            st.caption("Press Enter to the passcode check.")
+        st.session_state["doc_fail"] = st.session_state.get("doc_fail", 0) + 1
+        st.error("Wrong passcode.")
+
+
+def doctor_requests():
+    flt = st.radio("Show", ["Open", "Called", "Closed", "All"], horizontal=True, key="cr_flt")
+    sql = "SELECT * FROM consults" + ("" if flt == "All" else " WHERE status=?") + " ORDER BY id DESC"
+    rows = q(sql, () if flt == "All" else (flt,))
+    if not rows:
+        st.write("No requests here.")
+    for c in rows:
+        p = q("SELECT * FROM patients WHERE id=?", (c["patient_id"],), one=True)
+        if p is None:
+            continue
+        with st.expander(f"{c['created_at']}  |  {p['name']}  |  {c['status']}  |  best time: {c['preferred_time']}"):
+            patient_summary(p)
+            st.write("**Patient's message:** " + (c["message"] or "(none)"))
+            if c["screening_id"]:
+                sc = q("SELECT * FROM screenings WHERE id=?", (c["screening_id"],), one=True)
+                if sc:
+                    a, b = st.columns([1, 3])
+                    a.image(sc["thumb"], width=120)
+                    b.write(f"Related check: {sc['created_at']}, AI risk level **{sc['triage']}**. "
+                            f"Reported: {sc['duration'] or '-'}; {sc['symptoms'] or 'no symptoms ticked'}.")
+            reply = st.text_area("Reply or note for the patient", value=c["doctor_reply"] or "", key=f"cr_r{c['id']}")
+            status = st.selectbox("Status", ["Open", "Called", "Closed"],
+                                  index=["Open", "Called", "Closed"].index(c["status"]), key=f"cr_s{c['id']}")
+            if st.button("Save", key=f"cr_b{c['id']}"):
+                q("UPDATE consults SET doctor_reply=?, status=?, updated_at=? WHERE id=?",
+                  (reply.strip(), status, now(), c["id"]), commit=True)
+                st.rerun()
+
+
+def page_doctor():
+    if not st.session_state.get("doc_ok"):
+        tp, td = st.tabs(["Talk to a doctor", "Doctor login"])
+        with tp:
+            patient_consult_ui()
+        with td:
+            doctor_login()
         return
-    tab_r, tab_a = st.tabs(["Review screenings", "Analytics"])
-    with tab_a:
-        page_analytics()
-    with tab_r:
+    a, b = st.columns([5, 1])
+    a.subheader("Doctor area")
+    if b.button("Doctor log out", key="doc_logout"):
+        st.session_state["doc_ok"] = False
+        st.rerun()
+    n_open = q("SELECT COUNT(*) c FROM consults WHERE status='Open'", one=True)["c"]
+    n_pend = q("SELECT COUNT(*) c FROM screenings WHERE status='Pending review'", one=True)["c"]
+    t1, t2, t3, t4 = st.tabs([f"Call-back requests ({n_open})", f"Checks to review ({n_pend})",
+                              "Analytics", "Model details"])
+    with t1:
+        doctor_requests()
+    with t2:
         doctor_review()
+    with t3:
+        page_analytics()
+    with t4:
+        page_eval()
 
 
 def doctor_review():
+    if st.session_state.get("doc_notice"):
+        st.success(st.session_state.pop("doc_notice"))
     flt = st.radio("Show", ["Pending review", "Approved", "All"], horizontal=True)
     sql = "SELECT id,created_at,triage,status FROM screenings"
     rows = q(sql + (" ORDER BY id DESC" if flt == "All"
@@ -1228,14 +1560,21 @@ def doctor_review():
         if s["mal"] is not None:
             st.write(f"Malignant score {s['mal']:.0%}. Top class **{FULL[s['top_class']]}** "
                      f"(EfficientNet: {FULL[s['eff_class']]}, ResNet18: {FULL[s['res_class']]})")
-        st.write(f"ABCDE signs reported: {s['abcde']} of 5. Phone: {p['phone']}")
+        st.write(f"ABCDE signs reported: {s['abcde']} of 5. Noticed for: {s['duration'] or '-'}. "
+                 f"Symptoms: {s['symptoms'] or 'none ticked'}.")
+        patient_summary(p)
         final = st.selectbox("Final priority", list(COLORS),
                              index=list(COLORS).index(s["triage"]))
         note = st.text_area("Doctor's note", value=s["doctor_note"] or "")
         if st.button("Approve and release", type="primary"):
             q("UPDATE screenings SET triage=?, doctor_note=?, status='Approved' WHERE id=?",
               (final, note, sid), commit=True)
-            st.success("Approved. The patient will see the reviewed result.")
+            note_txt = "Approved. The patient will see the reviewed result."
+            if channels_for(p["auto_send"]):
+                s2 = q("SELECT * FROM screenings WHERE id=?", (sid,), one=True)
+                res = deliver_report(p, s2, p["report_lang"] or "en", channels_for(p["auto_send"]))
+                note_txt += " " + " ".join(m for _, _, m in res)
+            st.session_state["doc_notice"] = note_txt
             st.rerun()
 
 
@@ -1276,18 +1615,17 @@ with h1:
     st.markdown(f"<div class='hero'><h1>🩺 DermaCheck AI</h1><p>{t('sub')}{(' | Signed in as ' + _html.escape(_me['name'])) if _me is not None else ''}</p></div>",
                 unsafe_allow_html=True)
 
-PAGES = ["home", "screen", "history", "dashboard", "assistant", "hospitals", "doctor", "eval"]
+PAGES = ["home", "dashboard", "screen", "history", "assistant", "hospitals", "doctor"]
+ICONS = ["house", "person-circle", "camera", "clock-history", "chat-dots", "hospital", "person-badge"]
+default_idx = min(st.session_state.get("nav_idx", 0), len(PAGES) - 1)
 labels = [t("nav_" + pg) for pg in PAGES]
-sel = option_menu(None, labels,
-                  icons=["house", "camera", "clock-history", "bar-chart", "chat-dots",
-                         "hospital", "person-badge", "clipboard-data"],
-                  orientation="horizontal", default_index=st.session_state.get("nav_idx", 0))
+sel = option_menu(None, labels, icons=ICONS, orientation="horizontal", default_index=default_idx)
 st.session_state["nav_idx"] = labels.index(sel)
 page = PAGES[labels.index(sel)]
 
 {"home": page_home, "screen": page_screen, "history": page_history,
  "dashboard": page_dashboard, "assistant": page_assistant, "hospitals": page_hospitals,
- "doctor": page_doctor, "eval": page_eval}[page]()
+ "doctor": page_doctor}[page]()
 
 st.divider()
 st.caption(t("disclaimer"))
