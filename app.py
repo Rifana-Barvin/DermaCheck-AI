@@ -171,10 +171,15 @@ if file:
 
     c1, c2 = st.columns([1, 2])
     c1.image(img, caption="Your image", use_container_width=True)
-    if c2.button("Analyse", type="primary"):
+        problems, warnings = check_image(img)
+    for msg in warnings:
+        c2.warning(msg)
+    for msg in problems:
+        c2.error(msg)
+    confirmed = c2.checkbox("This is a close-up photo of one skin lesion")
+    if c2.button("Analyse", type="primary", disabled=bool(problems) or not confirmed):
         with st.spinner("Analysing... the first run loads the models and takes longer"):
             st.session_state["result"] = analyse(img, bin_thr, force2)
-
     r = st.session_state.get("result")
     if r:
         with c2:
