@@ -1438,18 +1438,33 @@ def page_hospitals():
     if st.button("Find hospitals") and place.strip():
         hdr = {"User-Agent": "DermaCheckAI/1.0 (student project)"}
         try:
-            g = requests.get("https://nominatim.openstreetmap.org/search",
-                             params={"q": place, "format": "json", "limit": 1},
-                             headers=hdr, timeout=20).json()
+            g_res = requests.get(
+                "https://nominatim.openstreetmap.org/search",
+                params={"q": place, "format": "json", "limit": 1},
+                headers=hdr,
+                timeout=20,
+            )
+            g_res.raise_for_status()
+            g = g_res.json() if g_res.text.strip() else []
             if not g:
                 st.warning("Place not found. Try a bigger town name.")
                 return
             lat, lon = float(g[0]["lat"]), float(g[0]["lon"])
             rad = radius * 1000
-            query = (f'[out:json][timeout:25];(node["amenity"="hospital"](around:{rad},{lat},{lon});'
-                     f'way["amenity"="hospital"](around:{rad},{lat},{lon}););out center 40;')
-            data = requests.post("https://overpass-api.de/api/interpreter",
-                                 data={"data": query}, headers=hdr, timeout=40).json()
+            query = (
+                f'[out:json][timeout:25];(node["amenity"="hospital"](around:{rad},{lat},{lon});'
+                f'way["amenity"="hospital"](around:{rad},{lat},{lon}););out center 40;'
+            )
+            o_res = requests.post(
+                "https://overpass-api.de/api/interpreter",
+                data={"data": query},
+                headers=hdr,
+                timeout=40,
+            )
+            if o_res.status_code != 200 or not o_res.text.strip().startswith("{"):
+                st.warning("The map server is busy right now. Please wait a few seconds and try again.")
+                return
+            data = o_res.json()
             rows = []
             for e in data.get("elements", []):
                 tags = e.get("tags", {})
