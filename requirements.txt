@@ -14,3 +14,9 @@ opencv-python-headless
 tensorflow-cpu
 torch
 torchvision
+streamlit>=1.39
+torch
+transformers>=4.44
+pillow
+numpy
+plotly
