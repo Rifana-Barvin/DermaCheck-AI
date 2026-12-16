@@ -14,3 +14,7 @@ opencv-python-headless
 tensorflow-cpu
 torch
 torchvision
+faiss-cpu
+groq
+pypdf
+sentence-transformers
