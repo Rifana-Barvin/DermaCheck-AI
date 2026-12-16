@@ -8,3 +8,4 @@ numpy
 tensorflow-cpu
 torch
 torchvision
+opencv-python-headless
