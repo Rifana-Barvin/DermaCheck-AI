@@ -8,6 +8,7 @@ import streamlit as st
 from PIL import Image, ImageOps
 from huggingface_hub import hf_hub_download
 from streamlit_option_menu import option_menu
+from content import LANGS, UI, GUIDE
 
 # ================= SETTINGS (edit here) =================
 BIN_REPO, BIN_FILE = "RifanaBarvin/DermaCheck-Binary-Classifier", "model (1).h5"
@@ -79,7 +80,7 @@ T = {
 
 def t(key):
     lang = st.session_state.get("lang", "en")
-    return T[lang].get(key, T["en"].get(key, key))
+    return UI.get(lang, UI["en"]).get(key, UI["en"].get(key, key))
 
 
 # ---------------- database (SQLite) ----------------
@@ -322,6 +323,13 @@ def make_pdf(p, s):
     else:
         line("The 7-class models were not run (first-stage AI did not flag cancer).")
     line(f"ABCDE warning signs reported: {s['abcde']} of 5")
+    g = GUIDE["en"][concern_class(s)]
+    pdf.ln(2)
+    line("AI finding: " + g["name"], 11, "B")
+    line(g["what"])
+    line("What to do next:", 11, "B")
+    for n, step in enumerate(g["steps"], 1):
+        line(f"{n}. {step}")
     if s["doctor_note"]:
         pdf.ln(2)
         line("Doctor's note:", 11, "B")
@@ -350,25 +358,56 @@ def current_patient():
 
 
 # ---------------- result display ----------------
+def concern_class(s):
+    """Which guidance to show: a class code, or 'routine' / 'inconclusive'."""
+    key = s["triage"]
+    if s["probs"] is None:
+        return "routine" if key == "ROUTINE" else "inconclusive"
+    if key in ("ROUTINE", "INCONCLUSIVE"):
+        return key.lower()
+    pr = json.loads(s["probs"])
+    top = CLASSES[int(np.argmax(pr))]
+    if key in ("URGENT", "SOON") and top not in MALIGNANT:
+        top = max(MALIGNANT, key=lambda c: pr[CLASSES.index(c)])
+    return top
+
+
 def show_result(sid):
     s = q("SELECT * FROM screenings WHERE id=?", (sid,), one=True)
     if s is None:
         return
     p = q("SELECT * FROM patients WHERE id=?", (s["patient_id"],), one=True)
+    lang = st.session_state.get("lang", "en")
     key = s["triage"]
     st.markdown(f"<div class='badge' style='background:{COLORS[key]}'>{t('lbl_' + key)}</div>",
                 unsafe_allow_html=True)
     st.write(t("msg_" + key))
     if s["status"] == "Approved":
-        st.success("Reviewed and approved by a doctor. " + (s["doctor_note"] or ""))
+        st.success(t("approved") + " " + (s["doctor_note"] or ""))
     else:
-        st.warning("Preliminary AI result. It has not been reviewed by a doctor yet.")
+        st.warning(t("prelim"))
+
+    gkey = concern_class(s)
+    guide = GUIDE.get(lang, GUIDE["en"])[gkey]
+    if gkey in CLASSES:
+        pr = json.loads(s["probs"])
+        title = t("finding") if gkey == s["top_class"] else t("main_concern")
+        st.markdown(f"### {title}: {guide['name']}")
+        st.caption(f"{pr[CLASSES.index(gkey)]:.0%}")
+    else:
+        st.markdown(f"### {guide['name']}")
+    st.markdown(f"**{t('h_what')}**")
+    st.write(guide["what"])
+    st.markdown(f"**{t('h_steps')}**")
+    for n, step in enumerate(guide["steps"], 1):
+        st.write(f"{n}. {step}")
+    st.info(t("not_dx"))
 
     c1, c2, c3 = st.columns(3)
-    c1.metric("Binary model: cancer probability", f"{s['p_cancer']:.0%}")
+    c1.metric(t("m_binary"), f"{s['p_cancer']:.0%}")
     if s["mal"] is not None:
-        c2.metric("Malignant-group score", f"{s['mal']:.0%}")
-        c3.metric("Most likely class", FULL[s["top_class"]])
+        c2.metric(t("m_mal"), f"{s['mal']:.0%}")
+        c3.metric(t("m_class"), FULL[s["top_class"]])
         pr = json.loads(s["probs"])
         dfp = pd.DataFrame({"Class": [FULL[c] for c in CLASSES],
                             "Probability": pr}).sort_values("Probability")
@@ -380,19 +419,20 @@ def show_result(sid):
 
     b1, b2 = st.columns(2)
     try:
-        b1.download_button("Download PDF report", make_pdf(p, s),
+        b1.download_button(t("pdf_btn"), make_pdf(p, s),
                            file_name=f"DermaCheck_DC-{s['id']:05d}.pdf",
                            mime="application/pdf", key=f"pdf{sid}")
     except Exception as e:
         b1.error(f"PDF could not be created: {e}")
     if b2.button(t("listen"), key=f"voice{sid}"):
-        lang = st.session_state.get("lang", "en")
-        audio = speak(f"{t('lbl_' + key)}. {t('msg_' + key)} {t('disclaimer')}", lang)
+        name = guide["name"] if lang == "en" else re.sub(r"\s*\([A-Za-z \-]+\)\s*$", "", guide["name"])
+        text = " ".join([t("lbl_" + key) + ".", t("msg_" + key), name + ".", guide["what"]]
+                        + guide["steps"] + [t("not_dx")])
+        audio = speak(text, lang)
         if audio:
             st.audio(audio, format="audio/mp3")
         else:
             st.warning("Voice output is unavailable right now.")
-
 
 # ---------------- pages ----------------
 def page_home():
@@ -619,7 +659,7 @@ def page_assistant():
             report = (f"PATIENT REPORT: priority {s['triage']}, status {s['status']}, "
                       f"most likely class {FULL.get(s['top_class'], 'not run')}, "
                       f"doctor note: {s['doctor_note'] or 'none'}.")
-    lang = "Tamil" if st.session_state.get("lang") == "ta" else "English"
+    lang = LANGS[st.session_state.get("lang", "en")][0]
     prompt = (f"You are the DermaCheck assistant. Answer ONLY from the SOURCES and PATIENT REPORT. "
               f"Never diagnose and never give drug doses. If the answer is not covered, say you do "
               f"not know and advise seeing a dermatologist. Cite sources like [1]. "
@@ -755,12 +795,13 @@ def page_eval():
 init_db()
 
 h1, h2 = st.columns([4, 1])
+with h2:
+    code = st.selectbox("Language", list(LANGS), format_func=lambda c: LANGS[c][2],
+                        key="lang_code")
+st.session_state["lang"] = code
 with h1:
     st.markdown(f"<div class='hero'><h1>🩺 DermaCheck AI</h1><p>{t('sub')}</p></div>",
                 unsafe_allow_html=True)
-with h2:
-    choice = st.radio("Language / மொழி", ["English", "தமிழ்"], horizontal=True, key="lang_name")
-st.session_state["lang"] = "ta" if choice == "தமிழ்" else "en"
 
 PAGES = ["home", "screen", "history", "dashboard", "assistant", "hospitals", "doctor", "eval"]
 labels = [t("nav_" + pg) for pg in PAGES]
