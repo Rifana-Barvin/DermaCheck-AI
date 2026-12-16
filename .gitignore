@@ -7,3 +7,7 @@ __pycache__/
 *.safetensors
 .env
 .streamlit/secrets.toml
+
+# patient data must never be committed
+dermacheck.db
+*.db
