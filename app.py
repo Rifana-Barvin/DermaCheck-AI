@@ -9,7 +9,6 @@ from PIL import Image, ImageOps
 from huggingface_hub import hf_hub_download
 from streamlit_option_menu import option_menu
 from content import LANGS, UI, GUIDE
-from rag_engine import get_pdf_path, load_rag_assets, ask_rag
 
 # ================= SETTINGS (edit here) =================
 BIN_REPO, BIN_FILE = "RifanaBarvin/DermaCheck-Binary-Classifier", "model (1).h5"
@@ -26,7 +25,6 @@ BIN_THRESHOLD = 0.30   # P(cancer) needed to go to stage 2 (provisional)
 MAL_SOON = 0.20        # malignant score for "Soon" (provisional)
 MAL_URGENT = 0.50      # malignant score for "Urgent" (provisional)
 DB_PATH = "dermacheck.db"
-GEMINI_MODEL = "gemini-2.0-flash"   # change if Google retires this name
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 COLORS = {"URGENT": "#dc2626", "SOON": "#f59e0b",
           "INCONCLUSIVE": "#6366f1", "ROUTINE": "#10b981"}
@@ -45,39 +43,6 @@ st.markdown("""<style>
 .badge{display:inline-block;color:white;font-weight:700;padding:.35rem .9rem;
        border-radius:999px;margin-bottom:.5rem;font-size:1.1rem}
 </style>""", unsafe_allow_html=True)
-
-# ---------------- translations (English + Tamil) ----------------
-T = {
-    "en": {
-        "nav_home": "Home", "nav_screen": "Screening", "nav_history": "History",
-        "nav_dashboard": "Dashboard", "nav_assistant": "Assistant",
-        "nav_hospitals": "Hospitals", "nav_doctor": "Doctor", "nav_eval": "Evaluation",
-        "sub": "AI skin-lesion screening support, supervised by doctors",
-        "disclaimer": "This is a screening aid, not a diagnosis. A doctor must confirm any result.",
-        "lbl_URGENT": "URGENT", "lbl_SOON": "SOON",
-        "lbl_INCONCLUSIVE": "INCONCLUSIVE", "lbl_ROUTINE": "ROUTINE",
-        "msg_URGENT": "The AI sees a high chance of a malignant class. See a dermatologist as soon as possible.",
-        "msg_SOON": "This may be a malignant or precancerous lesion. Book a dermatologist review soon.",
-        "msg_INCONCLUSIVE": "The result is not clear. A doctor must review this image.",
-        "msg_ROUTINE": "The first-stage AI did not flag cancer. This is not a clearance. A doctor should confirm, and any changing or worrying spot needs a dermatologist.",
-        "listen": "Listen to result",
-    },
-    "ta": {
-        "nav_home": "முகப்பு", "nav_screen": "பரிசோதனை", "nav_history": "வரலாறு",
-        "nav_dashboard": "டாஷ்போர்டு", "nav_assistant": "உதவியாளர்",
-        "nav_hospitals": "மருத்துவமனைகள்", "nav_doctor": "மருத்துவர்", "nav_eval": "மதிப்பீடு",
-        "sub": "மருத்துவர்களின் மேற்பார்வையில் AI தோல் பரிசோதனை உதவி",
-        "disclaimer": "இது ஒரு திரையிடல் உதவி மட்டுமே, நோயறிதல் அல்ல. எந்த முடிவையும் மருத்துவர் உறுதிப்படுத்த வேண்டும்.",
-        "lbl_URGENT": "அவசரம்", "lbl_SOON": "விரைவில்",
-        "lbl_INCONCLUSIVE": "உறுதியற்றது", "lbl_ROUTINE": "வழக்கமானது",
-        "msg_URGENT": "புற்றுநோய் வகையின் அதிக வாய்ப்பை AI காண்கிறது. விரைவில் தோல் மருத்துவரைச் சந்தியுங்கள்.",
-        "msg_SOON": "இது புற்றுநோய் அல்லது முன்-புற்றுநோய் புண்ணாக இருக்கலாம். விரைவில் தோல் மருத்துவரிடம் பரிசோதனை செய்யுங்கள்.",
-        "msg_INCONCLUSIVE": "முடிவு தெளிவாக இல்லை. மருத்துவர் இந்தப் படத்தைப் பார்க்க வேண்டும்.",
-        "msg_ROUTINE": "முதல் நிலை AI புற்றுநோயைக் கண்டறியவில்லை. இது முழுமையான உறுதி அல்ல. மருத்துவர் உறுதிப்படுத்த வேண்டும்; மாறும் அல்லது கவலைக்குரிய புள்ளிக்கு தோல் மருத்துவரைப் பாருங்கள்.",
-        "listen": "முடிவைக் கேளுங்கள்",
-    },
-}
-
 
 def t(key):
     lang = st.session_state.get("lang", "en")
@@ -287,7 +252,19 @@ def load_resnet():
     from torchvision.models import resnet18
     m = resnet18()
     m.fc = nn.Linear(m.fc.in_features, 7)
-    m.load_state_dict(torch.load(hf_hub_download(RES_REPO, RES_FILE), map_location="cpu"))
+    path = hf_hub_download(RES_REPO, RES_FILE)
+    try:
+        state = torch.load(path, map_location="cpu", weights_only=True)
+    except Exception:   # older checkpoint format; the file comes from a model repo we chose
+        state = torch.load(path, map_location="cpu", weights_only=False)
+    for k in ("state_dict", "model_state_dict", "model"):
+        if isinstance(state, dict) and k in state and isinstance(state[k], dict):
+            state = state[k]
+            break
+    if not isinstance(state, dict):          # a whole pickled model was saved
+        state = state.state_dict()
+    state = {k.replace("module.", "", 1): v for k, v in state.items()}
+    m.load_state_dict(state)
     return m.eval()
 
 
@@ -1066,7 +1043,13 @@ def page_screen(ctx="s"):
         if st.button("Check my skin", type="primary", key=f"{ctx}_go",
                      disabled=bool(problems) or not confirmed or need_name):
             with st.spinner("Checking... the first time can take a minute"):
-                r = analyse(img, bin_thr, force2)
+                try:
+                    r = analyse(img, bin_thr, force2)
+                except Exception as ex:
+                    st.error("The AI models could not run. "
+                             f"({type(ex).__name__}: {ex}). Check that the packages in "
+                             "requirements.txt installed and that the server can reach huggingface.co.")
+                    return
                 r["triage"] = triage_key(r, flags)
                 r["abcde"] = flags
                 aid = area_id
@@ -1269,157 +1252,60 @@ def page_analytics():
                             title="Screenings per day"), key="an_line")
 
 
-# ---------------- assistant (RAG-lite) ----------------
-KB = [
-    {"title": "Melanoma", "text": "Melanoma is the most serious common skin cancer because it can spread to other organs. It often looks like a dark, uneven or changing mole. Found early it is usually curable by surgery. Anyone with a suspicious lesion should see a dermatologist urgently. Only a biopsy can confirm it."},
-    {"title": "Basal cell carcinoma", "text": "Basal cell carcinoma is the most common skin cancer. It grows slowly and rarely spreads, but it can damage nearby skin if left alone. It often looks like a pearly bump or a sore that does not heal. Treatment is usually surgery, and a dermatologist decides the best option."},
-    {"title": "Actinic keratosis", "text": "Actinic keratosis is a rough, scaly patch caused by long-term sun damage. It is precancerous, meaning a small number can turn into squamous cell carcinoma. A dermatologist may treat it with freezing or creams. Daily sun protection lowers the risk."},
-    {"title": "Benign keratosis-like lesions", "text": "Benign keratosis-like lesions, including seborrheic keratosis, are non-cancerous growths that look waxy or stuck on. They usually need no treatment. They can be removed if they are irritated or for cosmetic reasons. Any that change or bleed should be checked."},
-    {"title": "Dermatofibroma", "text": "A dermatofibroma is a harmless firm bump, often on the legs. It usually needs no treatment. It can be removed if it is painful or bothersome."},
-    {"title": "Melanocytic nevus (mole)", "text": "A melanocytic nevus is a common mole and is usually harmless. Check moles regularly with the ABCDE rules and photograph them every few months to notice changes. See a dermatologist if one changes."},
-    {"title": "Vascular lesions", "text": "Vascular lesions, such as cherry angiomas, are made of small blood vessels and are usually harmless. A dermatologist can confirm the type. Laser treatment is available if the person wants them removed."},
-    {"title": "ABCDE warning signs", "text": "ABCDE stands for Asymmetry, Border irregularity, Colour variation, Diameter larger than about 6 mm, and Evolving (changing). Two or more signs mean the spot should be checked by a dermatologist."},
-    {"title": "Sun safety", "text": "Use broad-spectrum sunscreen of SPF 30 or higher, wear a hat and long sleeves, seek shade in the middle of the day, and avoid tanning beds. Examine your skin once a month, including hard-to-see areas."},
-    {"title": "When to see a doctor", "text": "See a doctor for a spot that is new, changing, bleeding, itching, painful, or a sore that does not heal within about four weeks. Do not wait for a screening app to confirm a worrying spot."},
-    {"title": "About DermaCheck AI", "text": "DermaCheck AI is a screening aid. Its models were trained on dermoscopy images, and accuracy on phone photos is unknown. It cannot diagnose skin cancer. A doctor must review every result."},
-]
-STOP = set("the a an is are of to in and or for what how do does can i my me it this that with on be".split())
-
-
-def retrieve(query, k=3):
-    words = set(re.findall(r"[a-z]+", query.lower())) - STOP
-    scored = []
-    for i, d in enumerate(KB):
-        doc = set(re.findall(r"[a-z]+", (d["title"] + " " + d["text"]).lower()))
-        scored.append((len(words & doc), i))
-    scored.sort(reverse=True)
-    if not scored or scored[0][0] == 0:
-        return list(range(len(KB)))       # no keyword match (for example a Tamil question): use all
-    return [i for s, i in scored[:k] if s > 0]
-
-
-def ask_gemini(prompt):
-    key = secret("GEMINI_API_KEY")
-    if not key:
-        return None
-    try:
-        r = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
-            headers={"x-goog-api-key": key}, timeout=40,
-            json={"contents": [{"parts": [{"text": prompt}]}]})
-        r.raise_for_status()
-        return r.json()["candidates"][0]["content"]["parts"][0]["text"]
-    except Exception:
-        return None
-
-
-
+# ---------------- assistant (RAG) ----------------
 def page_assistant():
-
     st.subheader("Skin health assistant")
+    st.caption("Ask questions about skin conditions, skin health, ABCDE warning signs and prevention. "
+               "Answers are retrieved from the DermaCheck knowledge document.")
+    st.warning("This assistant provides educational information only. "
+               "It cannot diagnose a condition or replace a dermatologist.")
 
-    st.caption(
-        "Ask questions about skin conditions, skin health, "
-        "ABCDE warning signs and prevention. "
-        "Answers are retrieved from the DermaCheck knowledge document."
-    )
-
-    st.warning(
-        "This assistant provides educational information only. "
-        "It cannot diagnose a condition or replace a dermatologist."
-    )
-
-    # Conversation history
     hist = st.session_state.setdefault("chat", [])
-
-    # Display previous messages
     for message in hist:
         st.chat_message(message["role"]).write(message["content"])
 
-    question = st.chat_input(
-        "Ask about skin health, lesions, ABCDE signs..."
-    )
-
+    question = st.chat_input("Ask about skin health, lesions, ABCDE signs...")
     if not question:
         return
-
-    hist.append({
-        "role": "user",
-        "content": question
-    })
-
+    hist.append({"role": "user", "content": question})
     st.chat_message("user").write(question)
 
-    # Get the response language
-    lang_code = st.session_state.get("lang", "en")
-
-    language_names = {
-        "en": "English",
-        "ta": "Tamil",
-        "hi": "Hindi",
-        "te": "Telugu",
-        "ml": "Malayalam"
-    }
-
-    language = language_names.get(lang_code, "English")
-
-    answer = None
-    sources = []
+    language = {"en": "English", "ta": "Tamil", "hi": "Hindi", "te": "Telugu",
+                "ml": "Malayalam"}.get(st.session_state.get("lang", "en"), "English")
+    answer, sources = None, []
 
     with st.chat_message("assistant"):
-
-        with st.spinner(
-            "Searching the DermaCheck knowledge base..."
-        ):
-
+        with st.spinner("Searching the DermaCheck knowledge base..."):
             try:
-                # Load RAG knowledge base
+                groq_key = secret("GROQ_API_KEY") or os.environ.get("GROQ_API_KEY")
+                if not groq_key:
+                    raise ValueError("GROQ_API_KEY is missing. Add GROQ_API_KEY = \"...\" to the app's "
+                                     "Secrets (Streamlit Cloud: Manage app > Settings > Secrets).")
+                # imported here so a missing RAG package cannot stop the rest of the app
+                from rag_engine import get_pdf_path, load_rag_assets, ask_rag
                 pdf_path = get_pdf_path()
+                if not os.path.isfile(pdf_path):   # also look next to app.py
+                    alt = os.path.join(os.path.dirname(os.path.abspath(__file__)), pdf_path)
+                    if os.path.isfile(alt):
+                        pdf_path = alt
                 rag_assets = load_rag_assets(pdf_path)
-
-                # Groq API key
-                groq_key = secret("GROQ_API_KEY")
-
-                # Retrieve and generate answer
-                result = ask_rag(
-                    question=question,
-                    rag_assets=rag_assets,
-                    api_key=groq_key,
-                    language=language,
-                    num_chunks=3
-                )
-
-                answer = result["answer"]
-                sources = result["sources"]
-
+                kwargs = {}
+                if secret("GROQ_MODEL"):
+                    kwargs["model_name"] = str(secret("GROQ_MODEL"))
+                result = ask_rag(question=question, rag_assets=rag_assets, api_key=groq_key,
+                                 language=language, num_chunks=3, **kwargs)
+                answer, sources = result["answer"], result["sources"]
             except Exception as error:
-
-                st.error(
-                    f"RAG assistant could not respond: {error}"
-                )
-
-                answer = (
-                    "The knowledge assistant is temporarily unavailable. "
-                    "Please try again later or consult a dermatologist."
-                )
-
+                st.error(f"The assistant could not respond: {error}")
+                answer = ("The knowledge assistant is temporarily unavailable. "
+                          "Please try again later or consult a dermatologist.")
         st.write(answer)
-
         if sources:
             with st.expander("View knowledge-base sources"):
                 for source in sources:
-                    st.markdown(
-                        f"- **{source['title']}**"
-                    )
-
-        st.caption(
-            "Information support only — not a medical diagnosis."
-        )
-
-    hist.append({
-        "role": "assistant",
-        "content": answer
-    })
+                    st.markdown(f"- **{source['title']}**")
+        st.caption("Information support only, not a medical diagnosis.")
+    hist.append({"role": "assistant", "content": answer})
 
 
 # ---------------- hospital finder ----------------
