@@ -5,7 +5,7 @@ huggingface_hub
 safetensors
 pillow
 numpy
+opencv-python-headless
 tensorflow-cpu
 torch
 torchvision
-opencv-python-headless
