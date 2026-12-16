@@ -1440,38 +1440,44 @@ def page_hospitals():
         try:
             g_res = requests.get(
                 "https://nominatim.openstreetmap.org/search",
-                params={"q": place, "format": "json", "limit": 1},
+                params={"q": place.strip(), "format": "json", "limit": 1},
                 headers=hdr,
                 timeout=20,
             )
             g_res.raise_for_status()
-            g = g_res.json() if g_res.text.strip() else []
+            g_raw = g_res.text.lstrip()
+            g = json.loads(g_raw) if g_raw.startswith("[") else []
             if not g:
                 st.warning("Place not found. Try a bigger town name.")
                 return
+
             lat, lon = float(g[0]["lat"]), float(g[0]["lon"])
             rad = radius * 1000
             query = (
-                f'[out:json][timeout:25];(node["amenity"="hospital"](around:{rad},{lat},{lon});'
-                f'way["amenity"="hospital"](around:{rad},{lat},{lon}););out center 40;'
+                f'[out:json][timeout:25];('
+                f'node["amenity"="hospital"](around:{rad},{lat},{lon});'
+                f'way["amenity"="hospital"](around:{rad},{lat},{lon});'
+                f');out center 40;'
             )
+
+            data = None
             for _url in (
                 "https://overpass-api.de/api/interpreter",
                 "https://overpass.kumi.systems/api/interpreter",
             ):
                 try:
                     o_res = requests.post(_url, data={"data": query}, headers=hdr, timeout=15)
-                    if o_res.status_code == 200 and o_res.text.strip().startswith("{"):
+                    raw = o_res.text.lstrip()
+                    if o_res.status_code == 200 and raw.startswith("{"):
+                        data = json.loads(raw)
                         break
-                except requests.exceptions.RequestException:
-                    o_res = None
-            if o_res is None:
-                st.warning("The map server timed out. Try a smaller search radius (such as 10–20 km) or try again.")
+                except Exception:
+                    data = None
+
+            if data is None:
+                st.warning("The map server is busy or timed out. Try a smaller search radius (such as 10–20 km) or try again.")
                 return
-            if o_res.status_code != 200 or not o_res.text.strip().startswith("{"):
-                st.warning("The map server is busy right now. Please wait a few seconds and try again.")
-                return
-            data = o_res.json()
+
             rows = []
             for e in data.get("elements", []):
                 tags = e.get("tags", {})
@@ -1479,17 +1485,25 @@ def page_hospitals():
                 lo = e.get("lon") or e.get("center", {}).get("lon")
                 if la is None or lo is None:
                     continue
-                rows.append({"Hospital": tags.get("name", "(unnamed)"), "lat": la, "lon": lo,
-                             "Phone": tags.get("phone", ""),
-                             "Distance (km)": round(haversine(lat, lon, la, lo), 1)})
+                rows.append({
+                    "Hospital": tags.get("name", "(unnamed)"),
+                    "lat": la,
+                    "lon": lo,
+                    "Phone": tags.get("phone", ""),
+                    "Distance (km)": round(haversine(lat, lon, la, lo), 1),
+                })
+
             if not rows:
                 st.warning("No hospitals found in OpenStreetMap for this area. Try a larger radius.")
                 return
+
             df = pd.DataFrame(rows).sort_values("Distance (km)")
             st.map(df[["lat", "lon"]])
             st.dataframe(df[["Hospital", "Distance (km)", "Phone"]])
-            st.caption("Data comes from OpenStreetMap and may be incomplete. It does not show whether "
-                       "a dermatology department is available, so call ahead.")
+            st.caption(
+                "Data comes from OpenStreetMap and may be incomplete. It does not show whether "
+                "a dermatology department is available, so call ahead."
+            )
         except Exception as e:
             st.error(f"The hospital search failed. Please try again later. ({e})")
 
