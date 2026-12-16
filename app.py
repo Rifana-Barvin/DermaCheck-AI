@@ -1,4 +1,5 @@
 import numpy as np
+import cv2
 import pandas as pd
 import streamlit as st
 from PIL import Image, ImageOps
@@ -108,7 +109,40 @@ def triage(r):
     return ("INCONCLUSIVE", "warning",
             "The first model flagged cancer but the 7-class models point to a benign class. "
             "Doctor review is needed.")
+@st.cache_resource
+def load_face_detector():
+    return cv2.CascadeClassifier(
+        cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
 
+
+def check_image(img):
+    """Cheap rule-based gate. Returns (problems that block, warnings)."""
+    problems, warnings = [], []
+    w, h = img.size
+    if min(w, h) < 200:
+        problems.append(f"The image is too small ({w}x{h}). Use at least 200 pixels on each side.")
+
+    gray = cv2.cvtColor(np.asarray(img.convert("RGB")), cv2.COLOR_RGB2GRAY)
+    scale = 512 / max(gray.shape)
+    if scale < 1:
+        gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+
+    brightness, contrast = float(gray.mean()), float(gray.std())
+    if brightness < 40:
+        problems.append("The image is too dark. Retake it in good, even light.")
+    elif brightness > 220:
+        problems.append("The image is too bright or washed out. Avoid flash glare.")
+    if contrast < 12:
+        problems.append("The image has almost no detail. Move closer to the lesion.")
+
+    if cv2.Laplacian(gray, cv2.CV_64F).var() < 60:
+        warnings.append("The image looks blurry. Hold the camera steady and focus on the lesion.")
+
+    faces = load_face_detector().detectMultiScale(gray, 1.1, 5, minSize=(60, 60))
+    if len(faces) > 0:
+        problems.append("A face was detected. Please upload a close-up of the skin lesion only, "
+                        "not a portrait.")
+    return problems, warnings
 
 # ---------------- UI ----------------
 st.title("🩺 DermaCheck AI")
