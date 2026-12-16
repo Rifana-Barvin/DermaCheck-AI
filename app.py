@@ -9,6 +9,8 @@ from PIL import Image, ImageOps
 from huggingface_hub import hf_hub_download
 from streamlit_option_menu import option_menu
 from content import LANGS, UI, GUIDE
+from i18n import tr, install_i18n
+import base64
 
 # ================= SETTINGS (edit here) =================
 BIN_REPO, BIN_FILE = "RifanaBarvin/DermaCheck-Binary-Classifier", "model (1).h5"
@@ -31,12 +33,53 @@ COLORS = {"URGENT": "#dc2626", "SOON": "#f59e0b",
           "INCONCLUSIVE": "#6366f1", "ROUTINE": "#10b981"}
 # ========================================================
 
-st.set_page_config(page_title="DermaCheck AI", page_icon="🩺", layout="wide")
+# ---------------- college logo ----------------
+# Put your college logo in the repo as  assets/college_logo.png  (or .jpg / .jpeg / .webp).
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _find_logo():
+    for ext in ("png", "jpg", "jpeg", "webp"):
+        pth = os.path.join(APP_DIR, "assets", f"college_logo.{ext}")
+        if os.path.exists(pth):
+            return pth
+    return None
+
+
+def data_uri(raw, mime):
+    return f"data:{mime};base64," + base64.b64encode(raw).decode()
+
+
+LOGO_PATH = _find_logo()
+LOGO_URI = None
+if LOGO_PATH:
+    with open(LOGO_PATH, "rb") as _f:
+        _ext = LOGO_PATH.rsplit(".", 1)[-1].lower()
+        LOGO_URI = data_uri(_f.read(), "image/jpeg" if _ext in ("jpg", "jpeg") else f"image/{_ext}")
+try:
+    COLLEGE_NAME = str(st.secrets.get("COLLEGE_NAME", "") or "")
+except Exception:
+    COLLEGE_NAME = os.environ.get("COLLEGE_NAME", "")
+
+st.set_page_config(page_title="DermaCheck AI", page_icon=(LOGO_PATH or "🩺"), layout="wide")
+install_i18n()   # makes the whole app follow the chosen language (see i18n.py)
 
 st.markdown("""<style>
 .block-container{padding-top:1rem;}
 .hero{background:linear-gradient(135deg,#0F766E,#0e7490 60%,#1d4ed8);color:white;
-      padding:1.1rem 1.5rem;border-radius:16px;margin-bottom:.6rem}
+      padding:1.1rem 1.5rem;border-radius:16px;margin-bottom:.6rem;display:flex;align-items:center;gap:1rem}
+.hero-logo{height:68px;width:auto;max-width:140px;object-fit:contain;background:white;border-radius:12px;padding:6px}
+.side-logo{text-align:center;margin-bottom:.4rem}
+.side-logo img{max-width:100%;max-height:90px;object-fit:contain}
+.side-college{font-weight:700;font-size:.95rem;margin-top:.2rem}
+.side-app{font-weight:800;font-size:1.15rem;text-align:center;margin:.2rem 0 .6rem 0}
+.profile-card{display:flex;align-items:center;gap:.7rem;padding:.7rem;border-radius:14px;
+              border:1px solid rgba(128,128,128,.3);background:rgba(128,128,128,.07);margin-bottom:.6rem}
+.avatar{width:56px;height:56px;border-radius:50%;object-fit:cover;flex:0 0 56px;border:2px solid #0F766E}
+.avatar-fallback{width:56px;height:56px;border-radius:50%;flex:0 0 56px;background:#0F766E;color:white;
+                 display:flex;align-items:center;justify-content:center;font-weight:700;font-size:1.4rem}
+.pname{font-weight:700;line-height:1.2;word-break:break-word}
+.psub{font-size:.8rem;opacity:.8}
 .hero h1{margin:0;color:white;font-size:1.8rem}
 .hero p{margin:.2rem 0 0 0;opacity:.92}
 .card{border:1px solid rgba(128,128,128,.3);border-radius:14px;padding:1rem;
@@ -151,10 +194,15 @@ def now():
 
 
 def secret(name, default=None):
+    """Reads .streamlit/secrets.toml (or Streamlit Cloud Secrets), then environment variables."""
     try:
-        return st.secrets[name]
+        v = st.secrets[name]
+        if v not in (None, ""):
+            return v
     except Exception:
-        return default
+        pass
+    v = os.environ.get(name)
+    return v if v else default
 
 
 # ---------------- passwords and accounts ----------------
@@ -673,11 +721,33 @@ def ui_text(lang, key):
 
 
 def email_ready():
-    return all(secret(n) for n in ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD"))
+    return bool(secret("SMTP_USER") and secret("SMTP_PASSWORD"))
+
+
+def sms_provider():
+    """'fast2sms', 'twilio' or None. Choose with SMS_PROVIDER, otherwise whichever keys are present."""
+    has_f2s = bool(secret("FAST2SMS_API_KEY"))
+    has_tw = bool(secret("TWILIO_SID") and secret("TWILIO_TOKEN")
+                  and (secret("TWILIO_FROM") or secret("TWILIO_MESSAGING_SERVICE_SID")))
+    want = str(secret("SMS_PROVIDER", "") or "").lower()
+    if want == "fast2sms":
+        return "fast2sms" if has_f2s else None
+    if want == "twilio":
+        return "twilio" if has_tw else None
+    return "fast2sms" if has_f2s else ("twilio" if has_tw else None)
 
 
 def sms_ready():
-    return all(secret(n) for n in ("TWILIO_SID", "TWILIO_TOKEN", "TWILIO_FROM"))
+    return sms_provider() is not None
+
+
+def missing_settings():
+    miss = []
+    if not email_ready():
+        miss += [n for n in ("SMTP_USER", "SMTP_PASSWORD") if not secret(n)]
+    if not sms_ready():
+        miss.append("FAST2SMS_API_KEY / TWILIO_SID, TWILIO_TOKEN, TWILIO_FROM")
+    return miss
 
 
 def report_parts(p, s, lang):
@@ -727,7 +797,9 @@ def report_sms(p, s, lang):
 def send_email(to, subject, html_body, text_body, pdf_bytes, filename):
     import smtplib, ssl
     from email.message import EmailMessage
-    host, user, pwd = secret("SMTP_HOST"), secret("SMTP_USER"), secret("SMTP_PASSWORD")
+    host = str(secret("SMTP_HOST", "smtp.gmail.com")).strip()
+    user = str(secret("SMTP_USER")).strip()
+    pwd = str(secret("SMTP_PASSWORD")).replace(" ", "")      # Gmail shows App Passwords with spaces
     port = int(secret("SMTP_PORT", 587))
     msg = EmailMessage()
     msg["Subject"], msg["To"] = subject, to
@@ -743,17 +815,64 @@ def send_email(to, subject, html_body, text_body, pdf_bytes, filename):
             srv.send_message(msg)
     else:
         with smtplib.SMTP(host, port, timeout=30) as srv:
+            srv.ehlo()
             srv.starttls(context=ctx)
+            srv.ehlo()
             srv.login(user, pwd)
             srv.send_message(msg)
 
 
 def send_sms(phone10, body):
-    r = requests.post(
-        f"https://api.twilio.com/2010-04-01/Accounts/{secret('TWILIO_SID')}/Messages.json",
-        data={"To": country_code() + phone10, "From": secret("TWILIO_FROM"), "Body": body},
-        auth=(secret("TWILIO_SID"), secret("TWILIO_TOKEN")), timeout=20)
-    r.raise_for_status()
+    prov = sms_provider()
+    if prov == "fast2sms":
+        unicode_text = any(ord(ch) > 127 for ch in body)          # Tamil / Hindi etc.
+        r = requests.post(
+            "https://www.fast2sms.com/dev/bulkV2",
+            headers={"authorization": str(secret("FAST2SMS_API_KEY")), "Content-Type": "application/json"},
+            json={"route": str(secret("FAST2SMS_ROUTE", "q")), "message": body,
+                  "language": "unicode" if unicode_text else "english", "flash": 0, "numbers": phone10},
+            timeout=20)
+        try:
+            data = r.json()
+        except Exception:
+            data = {}
+        if not (r.ok and data.get("return") is True):
+            m = data.get("message")
+            m = " ".join(m) if isinstance(m, list) else (m or r.text[:160])
+            raise RuntimeError(f"Fast2SMS: {m}")
+        return
+    if prov == "twilio":
+        form = {"To": country_code() + phone10, "Body": body}
+        if secret("TWILIO_MESSAGING_SERVICE_SID"):
+            form["MessagingServiceSid"] = secret("TWILIO_MESSAGING_SERVICE_SID")
+        else:
+            form["From"] = secret("TWILIO_FROM")
+        r = requests.post(
+            f"https://api.twilio.com/2010-04-01/Accounts/{secret('TWILIO_SID')}/Messages.json",
+            data=form, auth=(secret("TWILIO_SID"), secret("TWILIO_TOKEN")), timeout=20)
+        if not r.ok:
+            try:
+                m = r.json().get("message", r.text[:160])
+            except Exception:
+                m = r.text[:160]
+            raise RuntimeError(f"Twilio: {m}")
+        return
+    raise RuntimeError("No SMS provider is set up.")
+
+
+def why_failed(ex):
+    """A short, plain reason a person (or the app owner) can act on."""
+    import smtplib
+    if isinstance(ex, smtplib.SMTPAuthenticationError):
+        return ("The email login was refused. For Gmail, turn on 2-Step Verification and use a "
+                "16-character App Password in SMTP_PASSWORD (not your normal password).")
+    if isinstance(ex, smtplib.SMTPRecipientsRefused):
+        return "The receiving address was refused. Check the email address on the profile."
+    if isinstance(ex, smtplib.SMTPException):
+        return f"({type(ex).__name__}) {str(ex)[:140]}"
+    if isinstance(ex, OSError):
+        return "Could not reach the mail server. Check SMTP_HOST and SMTP_PORT (Gmail: smtp.gmail.com, 587)."
+    return f"({type(ex).__name__}) {str(ex)[:160]}"
 
 
 def channels_for(auto):
@@ -780,7 +899,7 @@ def deliver_report(p, s, lang, channels):
                                report_text(p, s, lang), pdf, f"DermaCheck_DC-{s['id']:05d}.pdf")
                     out.append(("Email", True, f"Report sent to {p['email']}."))
                 except Exception as ex:
-                    out.append(("Email", False, f"The email could not be sent ({type(ex).__name__})."))
+                    out.append(("Email", False, f"The email could not be sent. {why_failed(ex)}"))
         elif ch == "sms":
             if not sms_ready():
                 out.append(("SMS", False, "SMS sending is not switched on yet. Please download the PDF instead."))
@@ -789,8 +908,32 @@ def deliver_report(p, s, lang, channels):
                     send_sms(p["phone"], report_sms(p, s, lang))
                     out.append(("SMS", True, f"Summary sent to {country_code()}{p['phone']}."))
                 except Exception as ex:
-                    out.append(("SMS", False, f"The SMS could not be sent ({type(ex).__name__})."))
+                    out.append(("SMS", False, f"The SMS could not be sent. {why_failed(ex)}"))
     return out
+
+
+def delivery_check_ui(p):
+    """Lets the person (or the app owner) test email / SMS without running a screening."""
+    with st.expander("Check email / SMS setup"):
+        (st.success if email_ready() else st.warning)("Email is set up." if email_ready() else "Email is NOT set up yet.")
+        (st.success if sms_ready() else st.warning)("SMS is set up." if sms_ready() else "SMS is NOT set up yet.")
+        miss = missing_settings()
+        if miss:
+            st.caption("Missing settings: " + ", ".join(miss))
+        c1, c2 = st.columns(2)
+        msg = "Test message from DermaCheck AI. If you can read this, sending works."
+        if c1.button("Send a test email", key="test_mail", disabled=not (email_ready() and p["email"])):
+            try:
+                send_email(p["email"], "DermaCheck AI test", f"<p>{_html.escape(msg)}</p>", msg, None, "")
+                st.success(f"Test email sent to {p['email']}.")
+            except Exception as ex:
+                st.error(f"The email could not be sent. {why_failed(ex)}")
+        if c2.button("Send a test SMS", key="test_sms", disabled=not sms_ready()):
+            try:
+                send_sms(p["phone"], "DermaCheck AI: " + msg)
+                st.success(f"Test SMS sent to {country_code()}{p['phone']}.")
+            except Exception as ex:
+                st.error(f"The SMS could not be sent. {why_failed(ex)}")
 
 
 def show_delivery(results):
@@ -1185,6 +1328,8 @@ def profile_tab(p):
             else:
                 q("UPDATE patients SET pw_hash=? WHERE id=?", (hash_password(new), p["id"]), commit=True)
                 st.success("Password changed.")
+
+    delivery_check_ui(p)
 
 
 def overview_tab(p):
@@ -1601,27 +1746,64 @@ def page_eval():
 # ---------------- main layout ----------------
 init_db()
 
-h1, h2 = st.columns([4, 1])
-with h2:
-    code = st.selectbox("Language", list(LANGS), format_func=lambda c: LANGS[c][2],
-                        key="lang_code")
-st.session_state["lang"] = code
-_me = current_patient()
-if _me is not None:
-    with h2:
-        if st.button("Log out", key="logout_top"):
-            logout()
-with h1:
-    st.markdown(f"<div class='hero'><h1>🩺 DermaCheck AI</h1><p>{t('sub')}{(' | Signed in as ' + _html.escape(_me['name'])) if _me is not None else ''}</p></div>",
-                unsafe_allow_html=True)
-
 PAGES = ["home", "dashboard", "screen", "history", "assistant", "hospitals", "doctor"]
 ICONS = ["house", "person-circle", "camera", "clock-history", "chat-dots", "hospital", "person-badge"]
-default_idx = min(st.session_state.get("nav_idx", 0), len(PAGES) - 1)
-labels = [t("nav_" + pg) for pg in PAGES]
-sel = option_menu(None, labels, icons=ICONS, orientation="horizontal", default_index=default_idx)
+
+with st.sidebar:
+    # 1) college logo + app name
+    side_top = ""
+    if LOGO_URI:
+        side_top += f"<div class='side-logo'><img src='{LOGO_URI}' alt='logo'>"
+        if COLLEGE_NAME:
+            side_top += f"<div class='side-college'>{_html.escape(COLLEGE_NAME)}</div>"
+        side_top += "</div>"
+    side_top += "<div class='side-app'>🩺 DermaCheck AI</div>"
+    st.markdown(side_top, unsafe_allow_html=True)
+
+    # 2) profile card (filled in after the language is known, but shown here at the top)
+    profile_box = st.container()
+
+    # 3) language
+    st.session_state["lang"] = st.session_state.get("lang_code", "en")   # so this label is translated too
+    code = st.selectbox("Language", list(LANGS), format_func=lambda c: LANGS[c][2], key="lang_code")
+    st.session_state["lang"] = code
+
+    _me = current_patient()
+    with profile_box:
+        if _me is not None:
+            if _me["photo"]:
+                av = f"<img class='avatar' src='{data_uri(_me['photo'], 'image/jpeg')}' alt='profile'>"
+            else:
+                av = f"<div class='avatar-fallback'>{_html.escape((_me['name'] or '?')[:1].upper())}</div>"
+            st.markdown(f"<div class='profile-card'>{av}<div><div class='pname'>{_html.escape(_me['name'])}</div>"
+                        f"<div class='psub'>{tr('Mobile')} {_html.escape(str(_me['phone']))}</div>"
+                        f"<div class='psub'>✅ {tr('Logged in')}</div></div></div>", unsafe_allow_html=True)
+        else:
+            st.markdown("<div class='profile-card'><div class='avatar-fallback'>👤</div><div>"
+                        f"<div class='pname'>{tr('Not logged in')}</div>"
+                        f"<div class='psub'>{tr('Log in or register to start')}</div></div></div>",
+                        unsafe_allow_html=True)
+
+    # 4) navigation (all pages)
+    default_idx = min(st.session_state.get("nav_idx", 0), len(PAGES) - 1)
+    labels = [t("nav_" + pg) for pg in PAGES]
+    sel = option_menu(None, labels, icons=ICONS, orientation="vertical", default_index=default_idx,
+                      styles={"nav-link": {"font-size": "15px", "text-align": "left"},
+                              "nav-link-selected": {"background-color": "#0F766E"}})
+
+    # 5) log out + disclaimer
+    if _me is not None:
+        if st.button("Log out", key="logout_side", width="stretch"):
+            logout()
+    st.caption(t("disclaimer"))
+
 st.session_state["nav_idx"] = labels.index(sel)
 page = PAGES[labels.index(sel)]
+
+_who = (" | " + tr("Logged in") + ": " + _html.escape(_me["name"])) if _me is not None else ""
+_logo_html = f"<img class='hero-logo' src='{LOGO_URI}' alt='college logo'>" if LOGO_URI else ""
+st.markdown(f"<div class='hero'>{_logo_html}<div><h1>🩺 DermaCheck AI</h1><p>{t('sub')}{_who}</p></div></div>",
+            unsafe_allow_html=True)
 
 {"home": page_home, "screen": page_screen, "history": page_history,
  "dashboard": page_dashboard, "assistant": page_assistant, "hospitals": page_hospitals,
