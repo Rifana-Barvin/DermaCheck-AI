@@ -109,6 +109,8 @@ def triage(r):
     return ("INCONCLUSIVE", "warning",
             "The first model flagged cancer but the 7-class models point to a benign class. "
             "Doctor review is needed.")
+
+
 @st.cache_resource
 def load_face_detector():
     return cv2.CascadeClassifier(
@@ -144,6 +146,7 @@ def check_image(img):
                         "not a portrait.")
     return problems, warnings
 
+
 # ---------------- UI ----------------
 st.title("🩺 DermaCheck AI")
 st.caption("AI skin-lesion screening support. Not a diagnosis. A doctor must confirm any result.")
@@ -171,7 +174,8 @@ if file:
 
     c1, c2 = st.columns([1, 2])
     c1.image(img, caption="Your image", use_container_width=True)
-        problems, warnings = check_image(img)
+
+    problems, warnings = check_image(img)
     for msg in warnings:
         c2.warning(msg)
     for msg in problems:
@@ -180,6 +184,7 @@ if file:
     if c2.button("Analyse", type="primary", disabled=bool(problems) or not confirmed):
         with st.spinner("Analysing... the first run loads the models and takes longer"):
             st.session_state["result"] = analyse(img, bin_thr, force2)
+
     r = st.session_state.get("result")
     if r:
         with c2:
