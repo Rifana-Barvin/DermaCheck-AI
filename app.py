@@ -25,6 +25,14 @@ BIN_THRESHOLD = 0.30   # P(cancer) needed to go to stage 2 (provisional)
 MAL_SOON = 0.20        # malignant score for "Soon" (provisional)
 MAL_URGENT = 0.50      # malignant score for "Urgent" (provisional)
 DB_PATH = "dermacheck.db"
+# Doctors shown on the Doctor tab. Edit the specialty text so it states each doctor's real qualification.
+# This file is public on GitHub, so anyone can read these phone numbers.
+DOCTORS = [
+    {"name": "Dr. Rifana", "phone": "+918608428911", "specialty": "Skin health and skin-lesion screening"},
+    {"name": "Dr. Dhanush Sri", "phone": "+919626306771", "specialty": "Skin health and skin-lesion screening"},
+]
+ANY_DOCTOR = "Any available doctor"
+EMERGENCY_NOTE = "For a medical emergency, call 108 (ambulance) or go to the nearest hospital. Do not wait for a call-back."
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 COLORS = {"URGENT": "#dc2626", "SOON": "#f59e0b",
           "INCONCLUSIVE": "#6366f1", "ROUTINE": "#10b981"}
@@ -120,6 +128,7 @@ def init_db():
         id INTEGER PRIMARY KEY AUTOINCREMENT, patient_id INTEGER NOT NULL, screening_id INTEGER,
         message TEXT, preferred_time TEXT, status TEXT, doctor_reply TEXT,
         created_at TEXT, updated_at TEXT)""", commit=True)
+    add_col("consults", "doctor", "TEXT")
     q("CREATE INDEX IF NOT EXISTS idx_scr_patient ON screenings(patient_id, area_id)", commit=True)
     try:   # one account per phone number
         q("CREATE UNIQUE INDEX IF NOT EXISTS idx_patient_phone ON patients(phone)", commit=True)
@@ -1363,12 +1372,17 @@ def patient_summary(p):
 
 def patient_consult_ui():
     st.markdown("### Talk to a doctor")
-    phone = secret("DOCTOR_PHONE")
-    who = secret("DOCTOR_NAME", "the clinic")
-    if phone:
-        st.markdown(f"To speak to {who} now, call: **[{phone}](tel:{phone})**")
-    else:
-        st.caption("The clinic's phone number has not been added yet. You can still ask for a call-back below.")
+    st.caption(EMERGENCY_NOTE)
+    cols = st.columns(len(DOCTORS))
+    for col, d in zip(cols, DOCTORS):
+        digits = re.sub(r"[^0-9]", "", d["phone"])
+        with col:
+            st.markdown(f"<div class='card'><b>{_html.escape(d['name'])}</b><br>"
+                        f"<span style='opacity:.8'>{_html.escape(d['specialty'])}</span><br>"
+                        f"{_html.escape(d['phone'])}</div>", unsafe_allow_html=True)
+            b1, b2 = st.columns(2)
+            b1.link_button("📞 Call", f"tel:+{digits}", use_container_width=True)
+            b2.link_button("💬 WhatsApp", f"https://wa.me/{digits}", use_container_width=True)
     p = require_login()
     if p is None:
         return
@@ -1381,6 +1395,8 @@ def patient_consult_ui():
         st.info("You already have 3 requests waiting. Please wait for the doctor to reply.")
     else:
         with st.form("consult_form"):
+            who = st.selectbox("Which doctor would you like to hear from?",
+                               [ANY_DOCTOR] + [d["name"] for d in DOCTORS])
             sid = st.selectbox("Is this about one of your checks?", opts,
                                format_func=lambda i: "No, a general question" if i == 0 else lab[i])
             msg = st.text_area("What would you like to ask the doctor?", max_chars=600)
@@ -1388,8 +1404,9 @@ def patient_consult_ui():
             st.caption(f"The doctor will call {country_code()} {p['phone']}.")
             go = st.form_submit_button("Request a call-back", type="primary")
         if go:
-            q("INSERT INTO consults(patient_id,screening_id,message,preferred_time,status,created_at,updated_at) "
-              "VALUES(?,?,?,?,?,?,?)", (p["id"], sid or None, msg.strip(), when, "Open", now(), now()), commit=True)
+            q("INSERT INTO consults(patient_id,screening_id,message,preferred_time,status,created_at,updated_at,doctor) "
+              "VALUES(?,?,?,?,?,?,?,?)", (p["id"], sid or None, msg.strip(), when, "Open", now(), now(), who),
+              commit=True)
             st.success("Your request was sent. A doctor will call you.")
             st.rerun()
     mine = q("SELECT * FROM consults WHERE patient_id=? ORDER BY id DESC", (p["id"],))
@@ -1399,7 +1416,7 @@ def patient_consult_ui():
         for c in mine:
             with st.expander(f"{c['created_at']}  |  {names.get(c['status'], c['status'])}"):
                 st.write(c["message"] or "(no message)")
-                st.caption(f"Best time: {c['preferred_time']}")
+                st.caption(f"Best time: {c['preferred_time']}  |  Doctor: {c['doctor'] or ANY_DOCTOR}")
                 if c["doctor_reply"]:
                     st.success("Doctor's reply: " + c["doctor_reply"])
 
@@ -1427,15 +1444,18 @@ def doctor_login():
 
 def doctor_requests():
     flt = st.radio("Show", ["Open", "Called", "Closed", "All"], horizontal=True, key="cr_flt")
+    mine = st.selectbox("Requests for", ["All doctors"] + [d["name"] for d in DOCTORS], key="cr_doc")
     sql = "SELECT * FROM consults" + ("" if flt == "All" else " WHERE status=?") + " ORDER BY id DESC"
     rows = q(sql, () if flt == "All" else (flt,))
+    if mine != "All doctors":   # requests for this doctor, plus those for any doctor
+        rows = [r for r in rows if (r["doctor"] or ANY_DOCTOR) in (mine, ANY_DOCTOR)]
     if not rows:
         st.write("No requests here.")
     for c in rows:
         p = q("SELECT * FROM patients WHERE id=?", (c["patient_id"],), one=True)
         if p is None:
             continue
-        with st.expander(f"{c['created_at']}  |  {p['name']}  |  {c['status']}  |  best time: {c['preferred_time']}"):
+        with st.expander(f"{c['created_at']}  |  {p['name']}  |  {c['status']}  |  best time: {c['preferred_time']}  |  for: {c['doctor'] or ANY_DOCTOR}"):
             patient_summary(p)
             st.write("**Patient's message:** " + (c["message"] or "(none)"))
             if c["screening_id"]:
