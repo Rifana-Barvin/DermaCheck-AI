@@ -1398,10 +1398,51 @@ def find_hospitals(lat, lon, radius_km):
                      "lat": float(la), "lon": float(lo),
                      "Phone": tags.get("phone") or tags.get("contact:phone") or "",
                      "Distance (km)": round(haversine(lat, lon, la, lo), 1),
-                     "Directions": f"https://www.google.com/maps/dir/?api=1&destination={la},{lo}"})
+                     "OpenStreetMap": f"https://www.openstreetmap.org/directions?from={lat}%2C{lon}&to={la}%2C{lo}",
+                     "Google Maps": f"https://www.google.com/maps/search/?api=1&query={la},{lo}"})
     if not rows:
-        return pd.DataFrame(columns=["Hospital", "lat", "lon", "Phone", "Distance (km)", "Directions"])
+        return pd.DataFrame(columns=["Hospital", "lat", "lon", "Phone", "Distance (km)", "OpenStreetMap", "Google Maps"])
     return pd.DataFrame(rows).sort_values("Distance (km)").reset_index(drop=True)
+
+
+def leaflet_map(df, center, height=430):
+    """Interactive OpenStreetMap (Leaflet) map with a marker per hospital. No Google services needed."""
+    import streamlit.components.v1 as components
+    pts = [{"n": str(r["Hospital"]), "la": float(r["lat"]), "lo": float(r["lon"]),
+            "d": float(r["Distance (km)"]), "p": str(r["Phone"] or ""),
+            "u": str(r["OpenStreetMap"])} for _, r in df.iterrows()]
+    data = json.dumps({"c": [float(center[0]), float(center[1])], "pts": pts}).replace("</", "<\\/")
+    page = """<!DOCTYPE html><html><head><meta charset="utf-8">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>html,body,#m{height:100%;margin:0}#err{display:none;font:14px sans-serif;padding:12px;color:#92400e;background:#fffbeb}</style>
+</head><body><div id="err">The map could not load (check the internet connection). The table below still has all hospitals and direction links.</div>
+<div id="m"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+var D = __DATA__;
+if (typeof L === "undefined") { document.getElementById("err").style.display = "block"; }
+else {
+  var map = L.map("m").setView(D.c, 12);
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+    {maxZoom: 19, attribution: "&copy; OpenStreetMap contributors"}).addTo(map);
+  var b = [D.c];
+  L.circleMarker(D.c, {radius: 8, color: "#1d4ed8", fillColor: "#3b82f6", fillOpacity: .9})
+    .addTo(map).bindPopup("Your search location");
+  D.pts.forEach(function (p) {
+    var box = document.createElement("div");
+    var t = document.createElement("b"); t.textContent = p.n; box.appendChild(t);
+    box.appendChild(document.createElement("br"));
+    box.appendChild(document.createTextNode(p.d + " km away" + (p.p ? " | " + p.p : "")));
+    box.appendChild(document.createElement("br"));
+    var a = document.createElement("a"); a.href = p.u; a.target = "_blank"; a.rel = "noopener";
+    a.textContent = "Directions"; box.appendChild(a);
+    L.marker([p.la, p.lo]).addTo(map).bindPopup(box);
+    b.push([p.la, p.lo]);
+  });
+  if (b.length > 1) map.fitBounds(b, {padding: [30, 30], maxZoom: 15});
+}
+</script></body></html>""".replace("__DATA__", data)
+    components.html(page, height=height)
 
 
 def page_hospitals():
@@ -1428,7 +1469,8 @@ def page_hospitals():
                         st.warning("The map servers are busy or timed out. Try a smaller radius "
                                    "(10 to 20 km) or try again in a minute.")
                     else:
-                        st.session_state["hosp"] = {"df": df, "name": geo[2], "radius": radius}
+                        st.session_state["hosp"] = {"df": df, "name": geo[2], "radius": radius,
+                                                    "center": (geo[0], geo[1])}
     res = st.session_state.get("hosp")
     if not res:
         return
@@ -1437,9 +1479,11 @@ def page_hospitals():
     if df.empty:
         st.warning("No hospitals found in OpenStreetMap for this area. Try a larger radius.")
         return
-    st.map(df[["lat", "lon"]], size=80)
-    st.dataframe(df[["Hospital", "Distance (km)", "Phone", "Directions"]], hide_index=True,
-                 column_config={"Directions": st.column_config.LinkColumn("Directions", display_text="Open in Maps")})
+    leaflet_map(df, res["center"])
+    st.dataframe(df[["Hospital", "Distance (km)", "Phone", "OpenStreetMap", "Google Maps"]], hide_index=True,
+                 column_config={
+                     "OpenStreetMap": st.column_config.LinkColumn("Directions", display_text="OpenStreetMap route"),
+                     "Google Maps": st.column_config.LinkColumn("Google Maps", display_text="Open in Google Maps")})
     st.caption("Data comes from OpenStreetMap and may be incomplete. It does not show whether "
                "a dermatology department is available, so call ahead.")
 
