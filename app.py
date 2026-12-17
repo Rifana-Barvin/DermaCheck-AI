@@ -674,12 +674,33 @@ def ui_text(lang, key):
     return UI.get(lang, {}).get(key) or UI["en"].get(key, key)
 
 
+EMAIL_KEYS = ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD")
+SMS_KEYS = ("TWILIO_SID", "TWILIO_TOKEN", "TWILIO_FROM")
+
+
+def missing_keys(keys):
+    return [n for n in keys if not secret(n)]
+
+
 def email_ready():
-    return all(secret(n) for n in ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD"))
+    return not missing_keys(EMAIL_KEYS)
 
 
 def sms_ready():
-    return all(secret(n) for n in ("TWILIO_SID", "TWILIO_TOKEN", "TWILIO_FROM"))
+    return not missing_keys(SMS_KEYS)
+
+
+def why_failed(ex):
+    """A short, readable reason for an email / SMS failure."""
+    import smtplib
+    if isinstance(ex, smtplib.SMTPAuthenticationError):
+        return "the mail server rejected the login. For Gmail, use a 16-character App Password, not your normal password."
+    if isinstance(ex, requests.HTTPError) and ex.response is not None:
+        try:
+            return str(ex.response.json().get("message") or ex.response.text)[:200]
+        except Exception:
+            return ex.response.text[:200]
+    return f"{type(ex).__name__}: {ex}"[:200]
 
 
 def report_parts(p, s, lang):
@@ -729,7 +750,8 @@ def report_sms(p, s, lang):
 def send_email(to, subject, html_body, text_body, pdf_bytes, filename):
     import smtplib, ssl
     from email.message import EmailMessage
-    host, user, pwd = secret("SMTP_HOST"), secret("SMTP_USER"), secret("SMTP_PASSWORD")
+    host, user = secret("SMTP_HOST"), secret("SMTP_USER")
+    pwd = str(secret("SMTP_PASSWORD")).replace(" ", "")   # Gmail shows App Passwords with spaces
     port = int(secret("SMTP_PORT", 587))
     msg = EmailMessage()
     msg["Subject"], msg["To"] = subject, to
@@ -770,7 +792,8 @@ def deliver_report(p, s, lang, channels):
             if not p["email"]:
                 out.append(("Email", False, "There is no email address on your profile."))
             elif not email_ready():
-                out.append(("Email", False, "Email sending is not switched on yet. Please download the PDF instead."))
+                out.append(("Email", False, "Email is not set up yet. Missing in the app's Secrets: "
+                                            + ", ".join(missing_keys(EMAIL_KEYS)) + ". Please download the PDF instead."))
             else:
                 try:
                     R = REPORT_L.get(lang, REPORT_L["en"])
@@ -782,16 +805,17 @@ def deliver_report(p, s, lang, channels):
                                report_text(p, s, lang), pdf, f"DermaCheck_DC-{s['id']:05d}.pdf")
                     out.append(("Email", True, f"Report sent to {p['email']}."))
                 except Exception as ex:
-                    out.append(("Email", False, f"The email could not be sent ({type(ex).__name__})."))
+                    out.append(("Email", False, f"The email could not be sent: {why_failed(ex)}"))
         elif ch == "sms":
             if not sms_ready():
-                out.append(("SMS", False, "SMS sending is not switched on yet. Please download the PDF instead."))
+                out.append(("SMS", False, "SMS is not set up yet. Missing in the app's Secrets: "
+                                          + ", ".join(missing_keys(SMS_KEYS)) + ". Use the WhatsApp button or download the PDF."))
             else:
                 try:
                     send_sms(p["phone"], report_sms(p, s, lang))
                     out.append(("SMS", True, f"Summary sent to {country_code()}{p['phone']}."))
                 except Exception as ex:
-                    out.append(("SMS", False, f"The SMS could not be sent ({type(ex).__name__})."))
+                    out.append(("SMS", False, f"The SMS could not be sent: {why_failed(ex)}"))
     return out
 
 
@@ -816,6 +840,11 @@ def send_report_ui(p, s, ctx):
             chans = ["email" if c.startswith("Email") else "sms" for c in chosen]
             with st.spinner("Sending..."):
                 show_delivery(deliver_report(p, s, lang, chans))
+        from urllib.parse import quote
+        wa_no = re.sub(r"\D", "", country_code()) + p["phone"]
+        st.link_button("💬 Send to my WhatsApp (no setup needed)",
+                       f"https://wa.me/{wa_no}?text={quote(report_sms(p, s, lang))}")
+        st.caption("This opens WhatsApp with your report summary ready. Tap send.")
 
 
 def show_result(sid, ctx=""):
@@ -1034,11 +1063,12 @@ def page_screen(ctx="s"):
     symptoms = st.multiselect("Does the spot do any of these?", SYMPTOMS, key=f"{ctx}_sym")
     bin_thr, force2 = BIN_THRESHOLD, False
 
-    tab_up, tab_cam = st.tabs(["Upload a photo of the spot", "Use camera"])
-    with tab_up:
-        f1 = st.file_uploader("Photo of the spot", type=["jpg", "jpeg", "png"], key=f"{ctx}_up")
+    tab_cam, tab_up = st.tabs(["📷 Use camera", "Upload a photo of the spot"])
     with tab_cam:
         f2 = st.camera_input("Take a photo of the spot", key=f"{ctx}_cam")
+    with tab_up:
+        f1 = st.file_uploader("Photo of the spot (on a phone, choose Take Photo to use the camera app)",
+                              type=["jpg", "jpeg", "png"], key=f"{ctx}_up")
     file = f1 or f2
     if not file:
         st.write("Upload or take a close-up photo of one spot on your skin to begin.")
