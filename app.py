@@ -9,7 +9,6 @@ from PIL import Image, ImageOps
 from huggingface_hub import hf_hub_download
 from streamlit_option_menu import option_menu
 from content import LANGS, UI, GUIDE
-from hospital_finder import render_hospital_finder
 
 # ================= SETTINGS (edit here) =================
 BIN_REPO, BIN_FILE = "RifanaBarvin/DermaCheck-Binary-Classifier", "model (1).h5"
@@ -37,13 +36,28 @@ st.markdown("""<style>
 .block-container{padding-top:1rem;}
 .hero{background:linear-gradient(135deg,#0F766E,#0e7490 60%,#1d4ed8);color:white;
       padding:1.1rem 1.5rem;border-radius:16px;margin-bottom:.6rem}
+.hero{display:flex;align-items:center;gap:1rem}
+.hero .logo{background:white;border-radius:14px;padding:6px;height:88px;width:auto;flex:none}
 .hero h1{margin:0;color:white;font-size:1.8rem}
+.hero .dept{margin:.1rem 0 0 0;font-weight:600;opacity:.95;font-size:.95rem}
 .hero p{margin:.2rem 0 0 0;opacity:.92}
 .card{border:1px solid rgba(128,128,128,.3);border-radius:14px;padding:1rem;
       background:rgba(128,128,128,.07);height:100%}
 .badge{display:inline-block;color:white;font-weight:700;padding:.35rem .9rem;
        border-radius:999px;margin-bottom:.5rem;font-size:1.1rem}
 </style>""", unsafe_allow_html=True)
+
+def logo_html():
+    """College logo (logo.png next to app.py) as an inline image, or '' if the file is missing."""
+    import base64
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo.png")
+    try:
+        with open(path, "rb") as f:
+            return ("<img class='logo' alt='Sethu Institute of Technology' "
+                    f"src='data:image/png;base64,{base64.b64encode(f.read()).decode()}'>")
+    except OSError:
+        return ""
+
 
 def t(key):
     lang = st.session_state.get("lang", "en")
@@ -1310,10 +1324,124 @@ def page_assistant():
 
 
 # ---------------- hospital finder ----------------
+def haversine(la1, lo1, la2, lo2):
+    r = 6371.0
+    p1, p2 = math.radians(la1), math.radians(la2)
+    dp, dl = p2 - p1, math.radians(lo2 - lo1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(math.sqrt(a))
+
+
+HDR = {"User-Agent": "DermaCheckAI/1.0 (student project; contact: app owner)",
+       "Accept-Language": "en"}
+OVERPASS = ("https://overpass-api.de/api/interpreter",
+            "https://overpass.kumi.systems/api/interpreter",
+            "https://maps.mail.ru/osm/tools/overpass/api/interpreter")
+
+
+def geocode(place):
+    """Town name (or 'lat, lon') -> (lat, lon, display name) or None."""
+    m = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*", place)
+    if m and abs(float(m.group(1))) <= 90 and abs(float(m.group(2))) <= 180:
+        return float(m.group(1)), float(m.group(2)), place
+    tries = [place] if "," in place else [place, f"{place}, India"]
+    for text in tries:
+        try:
+            r = requests.get("https://nominatim.openstreetmap.org/search",
+                             params={"q": text, "format": "json", "limit": 1},
+                             headers=HDR, timeout=20)
+            if r.status_code == 200 and r.text.lstrip().startswith("["):
+                g = r.json()
+                if g:
+                    return float(g[0]["lat"]), float(g[0]["lon"]), g[0].get("display_name", place)
+        except Exception:
+            pass
+        try:   # backup geocoder
+            r = requests.get("https://photon.komoot.io/api/", params={"q": text, "limit": 1},
+                             headers=HDR, timeout=20)
+            f = r.json().get("features", []) if r.status_code == 200 else []
+            if f:
+                lo, la = f[0]["geometry"]["coordinates"]
+                return float(la), float(lo), text
+        except Exception:
+            pass
+    return None
+
+
+def find_hospitals(lat, lon, radius_km):
+    rad = int(radius_km * 1000)
+    query = (f'[out:json][timeout:25];('
+             f'node["amenity"="hospital"](around:{rad},{lat},{lon});'
+             f'way["amenity"="hospital"](around:{rad},{lat},{lon});'
+             f'relation["amenity"="hospital"](around:{rad},{lat},{lon});'
+             f');out center 60;')
+    data = None
+    for url in OVERPASS:
+        try:
+            r = requests.post(url, data={"data": query}, headers=HDR, timeout=30)
+            raw = r.text.lstrip()
+            if r.status_code == 200 and raw.startswith("{"):
+                data = json.loads(raw)
+                break
+        except Exception:
+            continue
+    if data is None:
+        return None
+    rows = []
+    for e in data.get("elements", []):
+        tags = e.get("tags", {})
+        la = e.get("lat") if e.get("lat") is not None else e.get("center", {}).get("lat")
+        lo = e.get("lon") if e.get("lon") is not None else e.get("center", {}).get("lon")
+        if la is None or lo is None:
+            continue
+        rows.append({"Hospital": tags.get("name") or tags.get("name:en") or "(unnamed hospital)",
+                     "lat": float(la), "lon": float(lo),
+                     "Phone": tags.get("phone") or tags.get("contact:phone") or "",
+                     "Distance (km)": round(haversine(lat, lon, la, lo), 1),
+                     "Directions": f"https://www.google.com/maps/dir/?api=1&destination={la},{lo}"})
+    if not rows:
+        return pd.DataFrame(columns=["Hospital", "lat", "lon", "Phone", "Distance (km)", "Directions"])
+    return pd.DataFrame(rows).sort_values("Distance (km)").reset_index(drop=True)
+
+
 def page_hospitals():
-    p = current_patient()
-    default_town = (p["town"] or "") if p else ""
-    render_hospital_finder(default_town=default_town)
+    st.subheader("Hospital finder")
+    # a form, so pressing Enter in the box works and the result stays after you move the slider
+    with st.form("hospital_form"):
+        place = st.text_input("Town or city", placeholder="Enter your nearest town or city (or latitude, longitude)")
+        radius = st.slider("Search radius (km)", 5, 50, 15)
+        go = st.form_submit_button("Find hospitals", type="primary")
+    if go:
+        if not place.strip():
+            st.warning("Please type a town or city name first.")
+        else:
+            with st.spinner("Looking up the place and nearby hospitals..."):
+                geo = geocode(place.strip())
+                if geo is None:
+                    st.session_state.pop("hosp", None)
+                    st.warning("Place not found. Try a bigger town name, add the state "
+                               "(for example 'Madurai, Tamil Nadu'), or type 'latitude, longitude'.")
+                else:
+                    df = find_hospitals(geo[0], geo[1], radius)
+                    if df is None:
+                        st.session_state.pop("hosp", None)
+                        st.warning("The map servers are busy or timed out. Try a smaller radius "
+                                   "(10 to 20 km) or try again in a minute.")
+                    else:
+                        st.session_state["hosp"] = {"df": df, "name": geo[2], "radius": radius}
+    res = st.session_state.get("hosp")
+    if not res:
+        return
+    df = res["df"]
+    st.caption(f"Showing hospitals within {res['radius']} km of: {res['name']}")
+    if df.empty:
+        st.warning("No hospitals found in OpenStreetMap for this area. Try a larger radius.")
+        return
+    st.map(df[["lat", "lon"]], size=80)
+    st.dataframe(df[["Hospital", "Distance (km)", "Phone", "Directions"]], hide_index=True,
+                 column_config={"Directions": st.column_config.LinkColumn("Directions", display_text="Open in Maps")})
+    st.caption("Data comes from OpenStreetMap and may be incomplete. It does not show whether "
+               "a dermatology department is available, so call ahead.")
 
 
 # ---------------- doctor page ----------------
@@ -1528,8 +1656,10 @@ if _me is not None:
         if st.button("Log out", key="logout_top"):
             logout()
 with h1:
-    st.markdown(f"<div class='hero'><h1>🩺 DermaCheck AI</h1><p>{t('sub')}{(' | Signed in as ' + _html.escape(_me['name'])) if _me is not None else ''}</p></div>",
-                unsafe_allow_html=True)
+    _who = (" | Signed in as " + _html.escape(_me["name"])) if _me is not None else ""
+    st.markdown(f"<div class='hero'>{logo_html()}<div><h1>🩺 DermaCheck AI</h1>"
+                "<p class='dept'>Sethu Institute of Technology | Department of AI &amp; DS</p>"
+                f"<p>{t('sub')}{_who}</p></div></div>", unsafe_allow_html=True)
 
 PAGES = ["home", "dashboard", "screen", "history", "assistant", "hospitals", "doctor"]
 ICONS = ["house", "person-circle", "camera", "clock-history", "chat-dots", "hospital", "person-badge"]
