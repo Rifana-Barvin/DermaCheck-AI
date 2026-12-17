@@ -1,4 +1,4 @@
-import io, os, re, json, math, sqlite3, hashlib, hmac, html as _html, secrets as pysecrets, datetime as dt
+import io, os, re, json, sqlite3, hashlib, hmac, html as _html, secrets as pysecrets, datetime as dt
 import numpy as np
 import pandas as pd
 import cv2
@@ -1324,168 +1324,27 @@ def page_assistant():
 
 
 # ---------------- hospital finder ----------------
-def haversine(la1, lo1, la2, lo2):
-    r = 6371.0
-    p1, p2 = math.radians(la1), math.radians(la2)
-    dp, dl = p2 - p1, math.radians(lo2 - lo1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 2 * r * math.asin(math.sqrt(a))
-
-
-HDR = {"User-Agent": "DermaCheckAI/1.0 (student project; contact: app owner)",
-       "Accept-Language": "en"}
-OVERPASS = ("https://overpass-api.de/api/interpreter",
-            "https://overpass.kumi.systems/api/interpreter",
-            "https://maps.mail.ru/osm/tools/overpass/api/interpreter")
-
-
-def geocode(place):
-    """Town name (or 'lat, lon') -> (lat, lon, display name) or None."""
-    m = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*", place)
-    if m and abs(float(m.group(1))) <= 90 and abs(float(m.group(2))) <= 180:
-        return float(m.group(1)), float(m.group(2)), place
-    tries = [place] if "," in place else [place, f"{place}, India"]
-    for text in tries:
-        try:
-            r = requests.get("https://nominatim.openstreetmap.org/search",
-                             params={"q": text, "format": "json", "limit": 1},
-                             headers=HDR, timeout=20)
-            if r.status_code == 200 and r.text.lstrip().startswith("["):
-                g = r.json()
-                if g:
-                    return float(g[0]["lat"]), float(g[0]["lon"]), g[0].get("display_name", place)
-        except Exception:
-            pass
-        try:   # backup geocoder
-            r = requests.get("https://photon.komoot.io/api/", params={"q": text, "limit": 1},
-                             headers=HDR, timeout=20)
-            f = r.json().get("features", []) if r.status_code == 200 else []
-            if f:
-                lo, la = f[0]["geometry"]["coordinates"]
-                return float(la), float(lo), text
-        except Exception:
-            pass
-    return None
-
-
-def find_hospitals(lat, lon, radius_km):
-    rad = int(radius_km * 1000)
-    query = (f'[out:json][timeout:25];('
-             f'node["amenity"="hospital"](around:{rad},{lat},{lon});'
-             f'way["amenity"="hospital"](around:{rad},{lat},{lon});'
-             f'relation["amenity"="hospital"](around:{rad},{lat},{lon});'
-             f');out center 60;')
-    data = None
-    for url in OVERPASS:
-        try:
-            r = requests.post(url, data={"data": query}, headers=HDR, timeout=30)
-            raw = r.text.lstrip()
-            if r.status_code == 200 and raw.startswith("{"):
-                data = json.loads(raw)
-                break
-        except Exception:
-            continue
-    if data is None:
-        return None
-    rows = []
-    for e in data.get("elements", []):
-        tags = e.get("tags", {})
-        la = e.get("lat") if e.get("lat") is not None else e.get("center", {}).get("lat")
-        lo = e.get("lon") if e.get("lon") is not None else e.get("center", {}).get("lon")
-        if la is None or lo is None:
-            continue
-        rows.append({"Hospital": tags.get("name") or tags.get("name:en") or "(unnamed hospital)",
-                     "lat": float(la), "lon": float(lo),
-                     "Phone": tags.get("phone") or tags.get("contact:phone") or "",
-                     "Distance (km)": round(haversine(lat, lon, la, lo), 1),
-                     "OpenStreetMap": f"https://www.openstreetmap.org/directions?from={lat}%2C{lon}&to={la}%2C{lo}",
-                     "Google Maps": f"https://www.google.com/maps/search/?api=1&query={la},{lo}"})
-    if not rows:
-        return pd.DataFrame(columns=["Hospital", "lat", "lon", "Phone", "Distance (km)", "OpenStreetMap", "Google Maps"])
-    return pd.DataFrame(rows).sort_values("Distance (km)").reset_index(drop=True)
-
-
-def leaflet_map(df, center, height=430):
-    """Interactive OpenStreetMap (Leaflet) map with a marker per hospital. No Google services needed."""
-    import streamlit.components.v1 as components
-    pts = [{"n": str(r["Hospital"]), "la": float(r["lat"]), "lo": float(r["lon"]),
-            "d": float(r["Distance (km)"]), "p": str(r["Phone"] or ""),
-            "u": str(r["OpenStreetMap"])} for _, r in df.iterrows()]
-    data = json.dumps({"c": [float(center[0]), float(center[1])], "pts": pts}).replace("</", "<\\/")
-    page = """<!DOCTYPE html><html><head><meta charset="utf-8">
-<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
-<style>html,body,#m{height:100%;margin:0}#err{display:none;font:14px sans-serif;padding:12px;color:#92400e;background:#fffbeb}</style>
-</head><body><div id="err">The map could not load (check the internet connection). The table below still has all hospitals and direction links.</div>
-<div id="m"></div>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
-<script>
-var D = __DATA__;
-if (typeof L === "undefined") { document.getElementById("err").style.display = "block"; }
-else {
-  var map = L.map("m").setView(D.c, 12);
-  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-    {maxZoom: 19, attribution: "&copy; OpenStreetMap contributors"}).addTo(map);
-  var b = [D.c];
-  L.circleMarker(D.c, {radius: 8, color: "#1d4ed8", fillColor: "#3b82f6", fillOpacity: .9})
-    .addTo(map).bindPopup("Your search location");
-  D.pts.forEach(function (p) {
-    var box = document.createElement("div");
-    var t = document.createElement("b"); t.textContent = p.n; box.appendChild(t);
-    box.appendChild(document.createElement("br"));
-    box.appendChild(document.createTextNode(p.d + " km away" + (p.p ? " | " + p.p : "")));
-    box.appendChild(document.createElement("br"));
-    var a = document.createElement("a"); a.href = p.u; a.target = "_blank"; a.rel = "noopener";
-    a.textContent = "Directions"; box.appendChild(a);
-    L.marker([p.la, p.lo]).addTo(map).bindPopup(box);
-    b.push([p.la, p.lo]);
-  });
-  if (b.length > 1) map.fitBounds(b, {padding: [30, 30], maxZoom: 15});
-}
-</script></body></html>""".replace("__DATA__", data)
-    components.html(page, height=height)
-
-
 def page_hospitals():
     st.subheader("Hospital finder")
-    # a form, so pressing Enter in the box works and the result stays after you move the slider
-    with st.form("hospital_form"):
-        place = st.text_input("Town or city", placeholder="Enter your nearest town or city (or latitude, longitude)")
-        radius = st.slider("Search radius (km)", 5, 50, 15)
-        go = st.form_submit_button("Find hospitals", type="primary")
-    if go:
-        if not place.strip():
-            st.warning("Please type a town or city name first.")
-        else:
-            with st.spinner("Looking up the place and nearby hospitals..."):
-                geo = geocode(place.strip())
-                if geo is None:
-                    st.session_state.pop("hosp", None)
-                    st.warning("Place not found. Try a bigger town name, add the state "
-                               "(for example 'Madurai, Tamil Nadu'), or type 'latitude, longitude'.")
-                else:
-                    df = find_hospitals(geo[0], geo[1], radius)
-                    if df is None:
-                        st.session_state.pop("hosp", None)
-                        st.warning("The map servers are busy or timed out. Try a smaller radius "
-                                   "(10 to 20 km) or try again in a minute.")
-                    else:
-                        st.session_state["hosp"] = {"df": df, "name": geo[2], "radius": radius,
-                                                    "center": (geo[0], geo[1])}
-    res = st.session_state.get("hosp")
-    if not res:
+    place = st.text_input("Town or city", placeholder="Enter your town or city, for example Madurai",
+                          key="hosp_place").strip()
+    if not place:
+        st.write("Type your town or city to get links to the hospital lists for that place.")
         return
-    df = res["df"]
-    st.caption(f"Showing hospitals within {res['radius']} km of: {res['name']}")
-    if df.empty:
-        st.warning("No hospitals found in OpenStreetMap for this area. Try a larger radius.")
-        return
-    leaflet_map(df, res["center"])
-    st.dataframe(df[["Hospital", "Distance (km)", "Phone", "OpenStreetMap", "Google Maps"]], hide_index=True,
-                 column_config={
-                     "OpenStreetMap": st.column_config.LinkColumn("Directions", display_text="OpenStreetMap route"),
-                     "Google Maps": st.column_config.LinkColumn("Google Maps", display_text="Open in Google Maps")})
-    st.caption("Data comes from OpenStreetMap and may be incomplete. It does not show whether "
-               "a dermatology department is available, so call ahead.")
+    from urllib.parse import quote_plus
+    st.markdown(f"#### Hospitals in {_html.escape(place)}")
+    c1, c2, c3 = st.columns(3)
+    c1.link_button("🏥 Hospitals (Google Maps)",
+                   f"https://www.google.com/maps/search/?api=1&query={quote_plus('hospitals in ' + place)}",
+                   use_container_width=True)
+    c2.link_button("🧴 Skin doctors (Google Maps)",
+                   f"https://www.google.com/maps/search/?api=1&query={quote_plus('dermatologist in ' + place)}",
+                   use_container_width=True)
+    c3.link_button("🗺️ Hospitals (OpenStreetMap)",
+                   f"https://www.openstreetmap.org/search?query={quote_plus('hospital ' + place)}",
+                   use_container_width=True)
+    st.caption("The links open in a new tab and show the list and map for this place. "
+               "Hospital details may be incomplete, so call ahead to confirm that a skin doctor is available.")
 
 
 # ---------------- doctor page ----------------
