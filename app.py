@@ -1029,6 +1029,71 @@ def abcde_form():
         return sum(st.checkbox(txt, key=f"abcde{n}") for n, txt in enumerate(items))
 
 
+PHONE_CAM_HTML = """
+<label class="camBtn" for="cam">📷 Open camera and take photo</label>
+<input id="cam" class="camIn" type="file" accept="image/*" capture="environment">
+<div id="camMsg" class="camMsg"></div>
+"""
+PHONE_CAM_CSS = """
+.camBtn{display:block;text-align:center;padding:1rem;border-radius:12px;background:#0F766E;color:#fff;
+        font:600 1.1rem sans-serif;cursor:pointer}
+.camIn{position:absolute;width:1px;height:1px;opacity:0;overflow:hidden}
+.camMsg{font:.9rem sans-serif;margin-top:.5rem;opacity:.8}
+"""
+PHONE_CAM_JS = """
+export default function (component) {
+  const { parentElement, setStateValue } = component;
+  const input = parentElement.querySelector('#cam');
+  const msg = parentElement.querySelector('#camMsg');
+  if (!input) return;
+  input.onchange = () => {
+    const f = input.files && input.files[0];
+    if (!f) return;
+    msg.textContent = 'Preparing photo...';
+    const url = URL.createObjectURL(f);
+    const img = new Image();
+    img.onload = () => {
+      const sc = Math.min(1, 1280 / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * sc);
+      c.height = Math.round(img.height * sc);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      setStateValue('photo', c.toDataURL('image/jpeg', 0.9));
+      msg.textContent = 'Photo ready.';
+    };
+    img.onerror = () => { msg.textContent = 'This photo could not be read. Please try again.'; };
+    img.src = url;
+  };
+}
+"""
+
+
+@st.cache_resource
+def phone_cam_component():
+    return st.components.v2.component("derma_phone_cam", html=PHONE_CAM_HTML,
+                                      css=PHONE_CAM_CSS, js=PHONE_CAM_JS)
+
+
+def phone_camera(key):
+    """Button that opens the phone's own camera app (no browser camera permission popup).
+    Returns a file-like JPEG or None. On a computer it opens the file chooser instead."""
+    import base64
+    try:
+        res = phone_cam_component()(key=key, on_photo_change=lambda: None)
+        data = getattr(res, "photo", None)
+    except Exception:
+        st.caption("This needs a newer Streamlit version. Use the camera or upload tab instead.")
+        return None
+    if not data or "," not in data:
+        return None
+    raw = base64.b64decode(data.split(",", 1)[1])
+    f = io.BytesIO(raw)
+    f.name = f"phone-{hashlib.md5(raw).hexdigest()[:12]}.jpg"
+    f.size = len(raw)
+    return f
+
+
 def page_screen(ctx="s"):
     p = require_login()
     if p is None:
@@ -1063,13 +1128,17 @@ def page_screen(ctx="s"):
     symptoms = st.multiselect("Does the spot do any of these?", SYMPTOMS, key=f"{ctx}_sym")
     bin_thr, force2 = BIN_THRESHOLD, False
 
-    tab_cam, tab_up = st.tabs(["📷 Use camera", "Upload a photo of the spot"])
+    tab_phone, tab_cam, tab_up = st.tabs(["📱 Phone camera", "💻 Webcam", "Upload a photo of the spot"])
+    with tab_phone:
+        st.caption("On a phone this opens your camera app straight away, with no permission popup. "
+                   "On a computer it opens a file chooser.")
+        f0 = phone_camera(f"{ctx}_phonecam")
     with tab_cam:
         f2 = st.camera_input("Take a photo of the spot", key=f"{ctx}_cam")
     with tab_up:
         f1 = st.file_uploader("Photo of the spot (on a phone, choose Take Photo to use the camera app)",
                               type=["jpg", "jpeg", "png"], key=f"{ctx}_up")
-    file = f1 or f2
+    file = f0 or f1 or f2
     if not file:
         st.write("Upload or take a close-up photo of one spot on your skin to begin.")
         return
